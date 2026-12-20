@@ -178,4 +178,4 @@ I'm telling my opencode to implement avx512 for my 9900x rig, brb
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
