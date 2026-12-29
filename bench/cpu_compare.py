@@ -85,21 +85,25 @@ def request(url, payload):
     return data
 
 
-def run(label, runs, pause=0, selected=()):
+def run(label, runs, pause=0, selected=(), native=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     env = dict(
         os.environ,
-        JINA_CPU_PACK="0" if label.startswith("ref") else "1",
-        JINA_HIGH_RES_BATCH_TIMER="0" if label.startswith("ref") else "1",
+        JINA_CPU_PACK="0" if label.startswith("ref") and not native else "1",
+        JINA_HIGH_RES_BATCH_TIMER="0"
+        if label.startswith("ref") and not native
+        else "1",
         JINA_MODEL_DTYPE="bfloat16",
         JINA_LORA_MERGE="0",
         JINA_TORCH_COMPILE="0",
         PYTHONUNBUFFERED="1",
         PYTHONFAULTHANDLER="1",
     )
+    if native:
+        env["JINA_CPU_NATIVE"] = "0" if label.startswith("ref") else "1"
     log = RESULTS / f"{label}.server.log"
     with log.open("w") as out:
         start = time.perf_counter()
@@ -131,10 +135,16 @@ def run(label, runs, pause=0, selected=()):
             else:
                 raise RuntimeError(log.read_text(errors="replace")[-2000:])
             print(label, "startup", round(time.perf_counter() - start, 2), flush=True)
-            if not label.startswith("ref"):
+            if native or not label.startswith("ref"):
                 startup = log.read_text(errors="replace")
                 if startup.count("BF16 projections packed") != 2:
                     raise RuntimeError("Expected both packed models. See " + str(log))
+                if (
+                    native
+                    and not label.startswith("ref")
+                    and startup.count("Jina native BF16 model check passed") != 2
+                ):
+                    raise RuntimeError("Expected both native models. See " + str(log))
             root = psutil.Process(proc.pid)
             process = max(
                 [root, *root.children(recursive=True)],
@@ -259,6 +269,11 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--tag", default="cpu")
     parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Compare packed PyTorch against native kernels with identical batch timers",
+    )
+    parser.add_argument(
         "--pause",
         type=float,
         default=0,
@@ -276,7 +291,7 @@ if __name__ == "__main__":
     for side in ("ref", "fast"):
         label = side + "_" + args.tag
         if args.mode in ("both", side):
-            data.append(run(label, args.runs, args.pause, args.cases))
+            data.append(run(label, args.runs, args.pause, args.cases, args.native))
         elif args.mode == "compare":
             data.append(json.loads((RESULTS / f"{label}.json").read_text()))
     if len(data) == 2:
