@@ -137,6 +137,71 @@ def mixed_pairs(clients, args):
     return results
 
 
+class TokenizerProbe:
+    """Time input preparation on the inference workers, excluding forward."""
+
+    def __init__(self):
+        import jina_server as service
+        from cpu_tokenizers import install
+
+        self.tr = service.embedding_model._first_module()
+        self.ranker = service.reranker_model
+        self.original = self.methods()
+        install(self.tr, self.ranker)
+        self.fast = self.methods()
+        self.forward = self.ranker.forward
+        self.ranker.forward = self.start_forward
+
+    def methods(self):
+        return (
+            self.tr.tokenize,
+            self.ranker._truncate_texts,
+            self.ranker._compute_single_batch,
+        )
+
+    def record(self, features):
+        for key in ("input_ids", "attention_mask"):
+            value = features[key]
+            self.inputs.append((value.shape, value.dtype, value.numpy().tobytes()))
+
+    def start_forward(self, *args, **kwargs):
+        self.ns += time.perf_counter_ns() - self.begin
+        self.record(kwargs)
+        return self.forward(*args, **kwargs)
+
+    def timed(self, fn, capture=False):
+        def measure(*args, **kwargs):
+            start = time.perf_counter_ns()
+            result = fn(*args, **kwargs)
+            self.ns += time.perf_counter_ns() - start
+            if capture:
+                self.record(result)
+            return result
+
+        return measure
+
+    def select(self, enabled):
+        self.ns = 0
+        self.inputs = []
+        tokenize, truncate, compute = self.fast if enabled else self.original
+
+        def batch(*args, **kwargs):
+            self.begin = time.perf_counter_ns()
+            return compute(*args, **kwargs)
+
+        self.tr.tokenize = self.timed(tokenize, capture=True)
+        self.ranker._truncate_texts = self.timed(truncate)
+        self.ranker._compute_single_batch = batch
+
+    def close(self):
+        (
+            self.tr.tokenize,
+            self.ranker._truncate_texts,
+            self.ranker._compute_single_batch,
+        ) = self.original
+        self.ranker.forward = self.forward
+
+
 def benchmark(address, models, args):
     kernels = [m.native for m in models]
     cache = models[0].adapter_cache
@@ -154,10 +219,16 @@ def benchmark(address, models, args):
             raise RuntimeError("Both models must pass CCD startup checks")
         baseline = kernels[0].regular
         labels = ("native", "ccd")
+    probe = TokenizerProbe() if args.tokenizers else None
+    if probe:
+        labels = ("original", "fast")
     clients = [Client(address) for _ in range(8)]
 
     def select(enabled):
         # Switch only after all requests in the previous batch have returned.
+        if probe:
+            probe.select(enabled)
+            return
         for model, native in zip(models, kernels, strict=True):
             model.native = native if enabled else baseline
             model.compact = enabled or args.ccd
@@ -175,6 +246,7 @@ def benchmark(address, models, args):
                 if args.ccd:
                     before = kernels[0].pool.placement()["slots"]
                 reference = None
+                reference_inputs = None
                 samples = {key: [] for key in labels}
                 for i in range(args.runs + 1):
                     for enabled in (False, True) if i % 2 == 0 else (True, False):
@@ -189,12 +261,38 @@ def benchmark(address, models, args):
                             result = [f.result()[0] for f in pending]
                             elapsed = (time.perf_counter_ns() - start) / 1e6
                         else:
-                            result, _, elapsed = clients[0].post(body)
+                            result, first, elapsed = clients[0].post(body)
                         if reference is None:
                             reference = result
-                        check(result, reference, name)
+                            if probe:
+                                reference_inputs = probe.inputs
+                        label = f"{name}, {labels[enabled]}, round {i}"
+                        # Concurrent requests can join in a different order.
+                        if probe and not isinstance(body, list):
+                            if not probe.inputs or probe.inputs != reference_inputs:
+                                raise AssertionError(
+                                    f"Token IDs or masks changed for {label}"
+                                )
+                        if probe and result != reference:
+                            diff = args.output.with_suffix(".diff.json")
+                            diff.parent.mkdir(parents=True, exist_ok=True)
+                            diff.write_text(
+                                json.dumps(
+                                    dict(label=label, expected=reference, actual=result)
+                                )
+                            )
+                        check(result, reference, label)
                         if i:
                             samples[labels[enabled]].append(round(elapsed, 3))
+                            if probe:
+                                key = labels[enabled]
+                                samples.setdefault(key + "_token_ms", []).append(
+                                    round(probe.ns / 1e6, 4)
+                                )
+                                if not isinstance(body, list):
+                                    samples.setdefault(key + "_ttfb_ms", []).append(
+                                        round(first, 3)
+                                    )
                 results[name] = samples
                 if args.ccd:
                     delta = kernels[0].pool.placement()["slots"] - before
@@ -279,7 +377,10 @@ def benchmark(address, models, args):
             print(results["placement"])
         return results
     finally:
-        select(True)
+        if probe:
+            probe.close()
+        else:
+            select(True)
         for c in clients:
             c.conn.close()
 
@@ -289,6 +390,11 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--pause", type=float, default=0.3)
     parser.add_argument("--switches", action="store_true")
+    parser.add_argument(
+        "--tokenizers",
+        action="store_true",
+        help="Keep native kernels fixed and compare tokenizer paths",
+    )
     parser.add_argument(
         "--ccd", action="store_true", help="Compare native OpenMP with CCD scheduling"
     )
@@ -309,6 +415,10 @@ def main():
         parser.error("runs must be positive and pause nonnegative")
     if args.mixed and not args.ccd:
         parser.error("--mixed requires --ccd")
+    if args.tokenizers:
+        if args.ccd or args.switches:
+            parser.error("--tokenizers compares only tokenizer paths")
+        os.environ["JINA_FAST_TOKENIZERS"] = "0"
     if args.ccd:
         os.environ.update(JINA_CPU_CCD="1", JINA_CPU_CCD_BATCH=str(int(args.mixed)))
     os.environ.update(

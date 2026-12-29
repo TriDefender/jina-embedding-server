@@ -31,7 +31,7 @@ TEXTS = [
 ]
 
 
-def cases():
+def cases(*, tokenizers=False):
     for name, task, prompt in [
         ("query", "retrieval", "query"),
         ("passage", "retrieval", "document"),
@@ -73,6 +73,68 @@ def cases():
     # Equal token counts prevent changes in the scheduler's coalescing choices
     # from changing SDPA's padded width between the two server processes.
     yield "clients8", [dict(input=f"How does topic {i} work?") for i in range(8)]
+    if tokenizers:
+        # Include the exact limits and cuts that can split a UTF-8 sequence.
+        yield (
+            "edge-doc",
+            dict(
+                input=[
+                    "",
+                    "\r\n",
+                    "\0",
+                    "\u0344",
+                    "é",
+                    "e\u0301",
+                    "<|endoftext|>",
+                    "🚌🫠",
+                    "<|embed_token|>",
+                    "<|rerank_token|>",
+                    "<|im_end|>",
+                    "<think>",
+                    "a\t\r\n",
+                ],
+                prompt_name="document",
+                batch_size=7,
+            ),
+        )
+        yield (
+            "edge-rank",
+            dict(
+                query="\n今天进行<|embed_token|>是什么\t？",
+                documents=[
+                    "",
+                    "   ",
+                    " <|endoftext|>",
+                    "<|rerank_token|>",
+                    "<|im_start|>",
+                    "e\u0301 日本語。",
+                    "📦\r\n",
+                    "📦\r\n",
+                ],
+                return_documents=True,
+                batch_size=3,
+            ),
+        )
+        yield (
+            "rankQ512",
+            dict(
+                query="9" * 511 + "😀" + " 再见，超出范围\n" * 1170,
+                documents=["alpha", "beta"],
+            ),
+        )
+        yield (
+            "rankD2048",
+            dict(
+                query="rare",
+                documents=["9" * 2046 + "😂some data " + "one two three four. " * 1600],
+            ),
+        )
+        yield (
+            "rankDrepeat",
+            dict(
+                query="abc", documents=["9" * 2048 + "test " * 10001] * 2, batch_size=1
+            ),
+        )
 
 
 def request(url, payload):
@@ -85,7 +147,9 @@ def request(url, payload):
     return data
 
 
-def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
+def run(
+    label, runs, pause=0, selected=(), native=False, lora_cache=None, tokenizers=False
+):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -104,13 +168,16 @@ def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
     )
     if native:
         env["JINA_CPU_NATIVE"] = "0" if label.startswith("ref") else "1"
-    if lora_cache:
+    if lora_cache or tokenizers:
         env.update(
             JINA_CPU_PACK="1",
             JINA_HIGH_RES_BATCH_TIMER="1",
-            JINA_LORA_CACHE="resident" if label.startswith("ref") else lora_cache,
             JINA_CPU_NATIVE=str(int(native)),
         )
+    if lora_cache:
+        env["JINA_LORA_CACHE"] = "resident" if label.startswith("ref") else lora_cache
+    if tokenizers:
+        env["JINA_FAST_TOKENIZERS"] = "0" if label.startswith("ref") else "1"
     log = RESULTS / f"{label}.server.log"
     with log.open("w") as out:
         start = time.perf_counter()
@@ -142,7 +209,7 @@ def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
             else:
                 raise RuntimeError(log.read_text(errors="replace")[-2000:])
             print(label, "startup", round(time.perf_counter() - start, 2), flush=True)
-            if native or lora_cache or not label.startswith("ref"):
+            if native or lora_cache or tokenizers or not label.startswith("ref"):
                 startup = log.read_text(errors="replace")
                 if startup.count("BF16 projections packed") != 2:
                     raise RuntimeError("Expected both packed models. See " + str(log))
@@ -150,9 +217,13 @@ def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
                     env["JINA_LORA_CACHE"] != "resident"
                 ):
                     raise RuntimeError("Unexpected LoRA policy. See " + str(log))
+                if tokenizers and ("fast tokenizers verified" in startup) != (
+                    env["JINA_FAST_TOKENIZERS"] == "1"
+                ):
+                    raise RuntimeError("Unexpected tokenizer path. See " + str(log))
                 if (
                     native
-                    and (lora_cache or not label.startswith("ref"))
+                    and (lora_cache or tokenizers or not label.startswith("ref"))
                     and startup.count("Jina native BF16 model check passed") != 2
                 ):
                     raise RuntimeError("Expected both native models. See " + str(log))
@@ -166,7 +237,7 @@ def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
             )
             print(label, "logical CPUs:", affinity, flush=True)
             with ThreadPoolExecutor(8) as pool:
-                for name, body in cases():
+                for name, body in cases(tokenizers=tokenizers):
                     if selected and name not in selected:
                         continue
                     times = []
@@ -279,10 +350,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--tag", default="cpu")
-    parser.add_argument(
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument(
         "--lora-cache",
         choices=["hot", "hot-direct"],
         help="Compare resident and hot LoRA on the same backend (--native for both)",
+    )
+    variant.add_argument(
+        "--tokenizers",
+        action="store_true",
+        help="Compare original and optimized tokenizers on the same backend (--native for both)",
     )
     parser.add_argument(
         "--native",
@@ -295,13 +372,19 @@ if __name__ == "__main__":
         default=0,
         help="Seconds between requests, outside timings",
     )
-    parser.add_argument("--cases", nargs="+", choices=[name for name, _ in cases()])
+    parser.add_argument(
+        "--cases", nargs="+", choices=[name for name, _ in cases(tokenizers=True)]
+    )
     parser.add_argument(
         "--mode", choices=["ref", "fast", "both", "compare"], default="both"
     )
     args = parser.parse_args()
     if args.runs < 1 or args.pause < 0:
         parser.error("runs must be positive and pause nonnegative")
+    if args.cases and set(args.cases).difference(
+        n for n, _ in cases(tokenizers=args.tokenizers)
+    ):
+        parser.error("Tokenizer boundary cases require --tokenizers")
     RESULTS.mkdir(exist_ok=True)
     data = []
     for side in ("ref", "fast"):
@@ -315,6 +398,7 @@ if __name__ == "__main__":
                     args.cases,
                     args.native,
                     args.lora_cache,
+                    args.tokenizers,
                 )
             )
         elif args.mode == "compare":

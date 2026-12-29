@@ -876,6 +876,20 @@ async def lifespan(app: FastAPI):
         print(f"      [FAIL] Failed to load reranker model: {e}")
         raise
 
+    # Experimental. Validate both local tokenizers before exposing either path.
+    if (
+        os.getenv("JINA_FAST_TOKENIZERS", "0").lower() in {"1", "true", "on"}
+        and not TORCH_COMPILE_ENABLED
+        and not LORA_MERGE_ENABLED
+    ):
+        try:
+            from cpu_tokenizers import install
+
+            install(embedding_model._first_module(), reranker_model)
+            stage("fast tokenizers verified")
+        except Exception as exc:
+            print(f"      [WARN] Using original tokenizers: {exc}")
+
     embedding_executor = ThreadPoolExecutor(
         max_workers=EMBEDDING_INFERENCE_WORKERS,
         thread_name_prefix="embedding-inference",
