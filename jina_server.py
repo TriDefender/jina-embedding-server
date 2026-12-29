@@ -110,6 +110,17 @@ TORCH_COMPILE_ENABLED = os.environ.get("JINA_TORCH_COMPILE", "0") not in {
     "False",
 }
 TORCH_COMPILE_MODE = os.environ.get("JINA_TORCH_COMPILE_MODE", "max-autotune")
+# Prepack BF16 projections on supported CPUs, retaining one backbone per service.
+# This is an eager-only inference path, independent of the merged LoRA pool.
+CPU_PACK_ENABLED = (
+    os.getenv("JINA_CPU_PACK", "1").lower() not in {"0", "false", "off"}
+    and MODEL_DTYPE == torch.bfloat16
+    and not TORCH_COMPILE_ENABLED
+    and not LORA_MERGE_ENABLED
+    and torch.backends.mkldnn.is_available()
+    and torch.backends.mkldnn.enabled
+    and getattr(torch.cpu, "get_capabilities", dict)().get("avx512_bf16", False)
+)
 REQUEST_TIMING_LOG = os.environ.get("JINA_REQUEST_TIMING_LOG", "0") in {
     "1",
     "true",
@@ -127,12 +138,13 @@ def check_cpu_capabilities():
     """Check CPU instruction set support using py-cpuinfo."""
     import cpuinfo
 
+    info = cpuinfo.get_cpu_info()
     cpu_info = {
         "cpu_count": os.cpu_count(),
         "pytorch_threads": torch.get_num_threads(),
         "pytorch_interop_threads": torch.get_num_interop_threads(),
         "platform": platform.platform(),
-        "cpu_brand": cpuinfo.get_cpu_info().get("brand_raw", "Unknown"),
+        "cpu_brand": info.get("brand_raw", "Unknown"),
         "avx": False,
         "avx2": False,
         "avx512": False,
@@ -141,7 +153,6 @@ def check_cpu_capabilities():
     }
 
     # Get all CPU flags
-    info = cpuinfo.get_cpu_info()
     flags = info.get("flags", [])
 
     # Check instruction set support
@@ -168,6 +179,7 @@ embedding_executor: ThreadPoolExecutor | None = None
 reranker_executor: ThreadPoolExecutor | None = None
 _merge_thread: threading.Thread | None = None
 reranker_lock = threading.Lock()  # Protects reranker_model._block_size mutations
+embedding_lock = threading.Lock()  # custom_st and PEFT share mutable adapter state
 
 # In-memory storage for Files and Batches
 files_storage: Dict[str, Dict[str, Any]] = {}  # file_id -> file metadata + content
@@ -182,6 +194,12 @@ batches_storage: Dict[str, Dict[str, Any]] = {}  # batch_id -> batch metadata
 # requests matched the best observed CPU encoder batch on this machine.
 BATCH_WINDOW_MS = max(0, int(os.environ.get("JINA_EMBEDDING_BATCH_WINDOW_MS", "2")))
 BATCH_MAX_SIZE = max(1, int(os.environ.get("JINA_EMBEDDING_BATCH_MAX_SIZE", "32")))
+HIGH_RES_BATCH_TIMER = (
+    sys.platform == "win32"
+    and sys.version_info >= (3, 11)
+    and 0 < BATCH_WINDOW_MS < 16
+    and os.getenv("JINA_HIGH_RES_BATCH_TIMER", "1").lower() not in {"0", "false", "off"}
+)
 
 
 class _PendingEmbedRequest:
@@ -199,7 +217,7 @@ class _PendingEmbedRequest:
 
 _pending_embeddings: list[_PendingEmbedRequest] = []
 _batch_flush_lock: asyncio.Lock | None = None
-_batch_timer_handle: asyncio.TimerHandle | None = None
+_batch_timer_handle: asyncio.TimerHandle | asyncio.Future | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +344,8 @@ def _encode_embeddings_sync(texts: List[str], encode_kwargs: Dict[str, Any]):
     """Run the blocking embedding model call outside the event loop."""
     if embedding_model is None:
         raise RuntimeError("Embedding model not loaded")
-    return embedding_model.encode(texts, **encode_kwargs)
+    with embedding_lock:
+        return embedding_model.encode(texts, **encode_kwargs)
 
 
 async def _encode_embeddings(texts: List[str], encode_kwargs: Dict[str, Any]):
@@ -394,7 +413,7 @@ def _patch_reranker_forward(model) -> None:
             attentions=outputs.attentions,
         )
 
-    type(model).forward = forward
+    model.forward = forward.__get__(model)
 
 
 def _rerank_sync(query: str, documents: List[str], top_n: Optional[int], batch_size: int):
@@ -471,7 +490,9 @@ async def _flush_embedding_batch():
 
             # Distribute results back
             for req_idx, start, end in spans:
-                reqs[req_idx].future.set_result(all_embs[start:end])
+                future = reqs[req_idx].future
+                if not future.done():
+                    future.set_result(all_embs[start:end])
         except Exception as e:
             # If encoding fails, propagate to all requests in group
             for r in reqs:
@@ -485,10 +506,19 @@ def _schedule_batch_flush():
     loop = asyncio.get_running_loop()
     if _batch_timer_handle is not None and not _batch_timer_handle.cancelled():
         return  # Already scheduled
-    _batch_timer_handle = loop.call_later(
-        BATCH_WINDOW_MS / 1000.0,
-        lambda: loop.create_task(_safe_flush()),
-    )
+    delay = BATCH_WINDOW_MS / 1000.0
+    if HIGH_RES_BATCH_TIMER:
+        # A 2 ms Proactor timer can wait a full Windows tick (~15.6 ms).
+        # Python 3.11+ sleep uses a waitable timer. Use one idle worker per
+        # pending window, without blocking the loop or changing system timers.
+        _batch_timer_handle = loop.run_in_executor(None, time.sleep, delay)
+        _batch_timer_handle.add_done_callback(
+            lambda f: None if f.cancelled() else loop.create_task(_safe_flush())
+        )
+    else:
+        _batch_timer_handle = loop.call_later(
+            delay, lambda: loop.create_task(_safe_flush())
+        )
 
 
 async def _safe_flush():
@@ -497,6 +527,8 @@ async def _safe_flush():
     if _batch_flush_lock is None:
         return
     async with _batch_flush_lock:
+        if _batch_timer_handle is not None:
+            _batch_timer_handle.cancel()  # A full batch may have flushed early.
         _batch_timer_handle = None  # Allow next request to schedule new timer
         await _flush_embedding_batch()
 
@@ -650,9 +682,17 @@ async def lifespan(app: FastAPI):
         # module-tree sweeps (see TaskModelPool.train/_apply notes). Measured
         # ~-17 ms per single-text request and ~-21 ms per 10-text batch on
         # this machine, at zero memory cost.
+        if CPU_PACK_ENABLED:
+            try:
+                from cpu_inference import pack_embedding
+
+                pack_embedding(embedding_model._first_module())
+                stage("embedding BF16 projections packed")
+            except Exception as e:
+                print(f"      [WARN] embedding packing skipped, using PEFT: {e}")
         try:
             _short_circuit_module_sweeps(embedding_model._first_module().model)
-            stage("PEFT sweep short-circuit applied")
+            stage("embedding sweep short-circuit applied")
         except Exception as e:
             print(f"      [WARN] sweep short-circuit failed: {e}")
 
@@ -678,6 +718,15 @@ async def lifespan(app: FastAPI):
             _patch_reranker_forward(reranker_model)
         except Exception as e:
             print(f"      [WARN] reranker forward patch failed (using stock): {e}")
+        else:
+            if CPU_PACK_ENABLED:
+                try:
+                    from cpu_inference import pack_reranker
+
+                    pack_reranker(reranker_model)
+                    stage("reranker BF16 projections packed")
+                except Exception as e:
+                    print(f"      [WARN] reranker packing skipped, using eager: {e}")
         stage("reranker model loaded")
     except Exception as e:
         print(f"      [FAIL] Failed to load reranker model: {e}")
@@ -1027,7 +1076,7 @@ async def create_embeddings(request: EmbeddingRequest):
         )
 
         # Flush immediately if we hit max batch size, otherwise schedule timer
-        if len(_pending_embeddings) >= BATCH_MAX_SIZE:
+        if len(_pending_embeddings) == BATCH_MAX_SIZE:
             loop.create_task(_safe_flush())
         else:
             _schedule_batch_flush()

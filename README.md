@@ -4,7 +4,20 @@ OpenAI-compatible API server for Jina embeddings and reranking models.
 ## Note：
 可将`custom_st.py` 放入 `\jinaai\jina-embeddings-v5-text-small` 下，连续进行相同任务时在本机获得1.27x的加速
 
-## Performance (Ryzen 9 9900X, BF16, 12 threads, 实测 HTTP 基准，多次运行区间)
+## CPU 推理加速
+
+在支持 AVX-512 BF16 和 oneDNN 的 CPU 上，默认使用 [BF16 推理实现](cpu_inference.py)。Embedding 只保留一份主干和各任务的 LoRA A、B 矩阵，按请求选择适配器，仍然分别计算 `W(x)` 和 `B(A(x))`。重排模型保留原有的 projector、分块、评分和排序逻辑。模型文件和接口不变，无需量化或重新下载。
+
+- 启动时按小段映射本地单文件 `model.safetensors`，将共享输入的投影拼接并排成 oneDNN 使用的 BF16 布局。运行时无需为每个请求重复转换大矩阵。
+- Embedding 在同一批内共享完全相同的 token 和有效长度，跳过右侧补齐位置的投影计算，按原顺序返回向量。不会跨请求保存文本或向量。
+- 重排仅复用固定提示模板开头 96 个 token 的 K/V。每次核对前缀，查询和文档照常计算。两种服务在最后一次注意力计算之后，只对输出所需的位置运行剩余计算。
+- Windows 上的 Python 3.11+ 默认用工作线程等待短合批窗口，降低事件循环计时粒度对单条请求延迟的影响。不同合批方式可能改变补齐宽度，原实现的 BF16 结果本身也会随之变化。
+
+启动日志应分别出现 `embedding BF16 projections packed` 和 `reranker BF16 projections packed`。不支持的硬件、其他精度、`torch.compile` 或旧的 LoRA 合并池继续走原路径。检查点与转换条件不匹配时会记录警告并保留原模型。设置 `JINA_CPU_PACK=0` 可关闭模型优化，`JINA_HIGH_RES_BATCH_TIMER=0` 恢复事件循环定时器，修改后重启服务生效。
+
+见 [本分支的 HTTP 对照、内存和一致性测试](bench/cpu_inference.md)。离线单元测试使用 `python -m unittest -v test_cpu_inference`，真实模型对照使用 `python bench/cpu_compare.py`。
+
+## 历史基准（启用上述优化之前，Ryzen 9 9900X，BF16，12 线程）
 
 默认配置（零额外内存）：
 
@@ -52,6 +65,8 @@ $env:JINA_MODEL_DTYPE = "bfloat16"
 $env:JINA_EMBEDDING_BATCH_WINDOW_MS = "2"
 $env:JINA_EMBEDDING_BATCH_MAX_SIZE = "32"
 $env:JINA_RERANKER_BLOCK_SIZE = "16"
+$env:JINA_CPU_PACK = "1"
+$env:JINA_HIGH_RES_BATCH_TIMER = "1"
 $env:JINA_LORA_MERGE = "0"          # 1 = 按任务预合并 LoRA：串行再 -30%，代价 +4.8 GB 常驻内存
 ```
 
