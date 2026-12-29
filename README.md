@@ -19,6 +19,18 @@ OpenAI-compatible API server for Jina embeddings and reranking models.
 
 Windows 上的 Ryzen 9 9900X 另有一套[可选的 C++ BF16 内核与实测记录](native_cpu/README.md)。默认关闭，需手动编译并设置 `JINA_CPU_NATIVE=1`。它复用现有主干和独立 LoRA 权重，不需要额外模型文件。
 
+### 按需加载 LoRA
+
+默认 `JINA_LORA_CACHE=resident` 让四套 LoRA 都常驻。检索为主时可用 `hot` 固定保留 `retrieval`，另外三个任务共用一个预留槽。打包权重占用从 196 MiB 降到 98 MiB，切换时另需 3.5 MiB 读缓冲。Windows 下可选 `hot-direct` 按需分配第二个槽并绕过系统文件缓存。
+
+```powershell
+$env:JINA_LORA_CACHE = "hot"
+python jina_server.py --prepare-lora
+python jina_server.py
+```
+
+离线准备步骤可省略，届时首次使用各冷任务会生成对应文件。详见[缓存策略、适用范围、验证和回退](bench/lora_cache.md)。
+
 ## 历史基准（启用上述优化之前，Ryzen 9 9900X，BF16，12 线程）
 
 默认配置（零额外内存）：

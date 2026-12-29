@@ -12,6 +12,7 @@ import logging
 import mmap
 import os
 import sys
+from contextlib import nullcontext
 
 import torch
 from torch import nn
@@ -22,15 +23,32 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 from native_cpu import Adapters, Panels, Prefix, Workspace, configure
 
 
-def pack_embedding(transformer):
+def pack_embedding(transformer, *, cold_tasks=(), cache_dir=None, direct=False):
     """Swap the inference backbone only after all weight conversions succeed."""
     if transformer.tokenizer.padding_side != "right":
         raise ValueError("expected a right-padding embedding tokenizer")
     tasks = tuple(transformer.config.task_names)
     if not tasks or "retrieval" not in tasks:
         raise ValueError("unknown adapter configuration")
-    candidate = Packed(transformer.model.base_model.model, tasks=tasks)
+    backbone = transformer.model.base_model.model
+    candidate = Packed(backbone, tasks=tasks)
+    if cold_tasks:
+        from lora_cache import AdapterCache
+
+        if tasks != ("retrieval",):
+            raise ValueError("expected only the pinned retrieval adapter")
+        candidate.adapter_cache = AdapterCache(
+            backbone.name_or_path,
+            candidate.layers,
+            cold_tasks,
+            cache_dir,
+            direct=direct,
+        )
+        candidate.tasks = tasks + tuple(cold_tasks)
     candidate.set_adapter(getattr(transformer, "_active_task", None) or "retrieval")
+    # custom_st validates the selected task before calling set_adapter().
+    if cold_tasks:
+        transformer.config.task_names = list(candidate.tasks)
     transformer.model = candidate
 
 
@@ -43,10 +61,12 @@ def encode_mixed(encoder, inputs):
     model = transformer.model
     if not isinstance(model, Packed) or not model.native or not model.native.team:
         return None
-    names = []
+    names = [task for task, _, _ in inputs]
+    if not model.can_mix(names):
+        return None
     ids = []
     for task, prompt, text in inputs:
-        if len(text) > 384 or task not in model.layers[0].qkv.panels:
+        if len(text) > 384:
             return None
         name = prompt if prompt is not None else encoder.default_prompt_name
         prefix = encoder.prompts[name] if name is not None else ""
@@ -54,7 +74,6 @@ def encode_mixed(encoder, inputs):
         tokens = batch["input_ids"]
         if not 2 <= tokens.size(1) <= 64 or not batch["attention_mask"].all():
             return None
-        names.append(task)
         ids.append(tokens)
     if sum(x.size(1) for x in ids) > 240:
         return None
@@ -172,6 +191,7 @@ class _Projection:
             ]
         )
         self.sizes = [m.out_features for m in modules]
+        self.lora_names = tuple("base_model.model." + path + name for name in names)
         self.adapters = {}
         self.panels = {}
         for task in tasks:
@@ -528,6 +548,8 @@ class Packed(nn.Module):
         self.norm = copy.deepcopy(model.norm)
         self.rotary_emb = model.rotary_emb
         self.task = "retrieval" if tasks else None
+        self.tasks = tuple(tasks)
+        self.adapter_cache = None
         self.prefix_ids = None
         self.suffix_ids = ()
         self.markers = markers
@@ -578,9 +600,31 @@ class Packed(nn.Module):
         logging.getLogger("uvicorn.error").info("Jina native BF16 model check passed")
 
     def set_adapter(self, task):
-        if task not in self.layers[0].qkv.adapters:
+        if task not in self.tasks:
             raise ValueError(f"unknown adapter: {task}")
         self.task = task
+
+    def can_mix(self, names):
+        if any(n not in self.tasks for n in names):
+            return False
+        return self.adapter_cache is None or len(set(names) - {"retrieval"}) <= 1
+
+    def _run_layers(self, x, task, rope, attention, save, select):
+        # Both the oneDNN and native paths borrow the same storage. A cold
+        # layer becomes visible only after its read and checksum have finished.
+        load = nullcontext()
+        if self.adapter_cache is not None and task != "retrieval":
+            names = task.names if isinstance(task, Adapters) else (task,)
+            load = self.adapter_cache.use(names)
+        with load as wait:
+            last = len(self.layers) - 1
+            for index, layer in enumerate(self.layers):
+                if wait is not None:
+                    wait(index)
+                x = layer(
+                    x, task, rope, attention, save, select if index == last else None
+                )
+        return x
 
     @property
     def device(self):
@@ -591,6 +635,8 @@ class Packed(nn.Module):
         """Pack independent, unpadded singleton inputs from ready task groups."""
         if self.markers is not None or not self.native or not self.native.team:
             raise ValueError("mixed LoRA requires CCD embedding inference")
+        if not self.can_mix(names):
+            raise ValueError("mixed LoRA tasks exceed available adapters")
         if any(x.ndim != 2 or x.shape[0] != 1 for x in ids):
             raise ValueError("expected one sequence per task group")
         lengths = [x.size(1) for x in ids]
@@ -602,9 +648,7 @@ class Packed(nn.Module):
         x = self.embed_tokens(torch.cat(ids, dim=1))
         rope = self.rotary_emb(x, positions)
         attention = _SeparateAttention(lengths, self.native)
-        for layer in self.layers[:-1]:
-            x = layer(x, tasks, rope, attention, 0)
-        x = self.layers[-1](x, tasks, rope, attention, 0, select)
+        x = self._run_layers(x, tasks, rope, attention, 0, select)
         return self.norm(x)[0]
 
     @torch.inference_mode()
@@ -714,10 +758,7 @@ class Packed(nn.Module):
         )
         x = self.embed_tokens(ids)
         rope = self.rotary_emb(x, positions)
-        task = self.task
-        for layer in self.layers[:-1]:
-            x = layer(x, task, rope, attention, save)
-        x = self.layers[-1](x, task, rope, attention, save, select)
+        x = self._run_layers(x, self.task, rope, attention, save, select)
         x = self.norm(x)
         if inverse is not None:
             x = x.index_select(1, inverse)

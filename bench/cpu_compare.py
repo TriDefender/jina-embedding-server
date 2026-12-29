@@ -85,7 +85,7 @@ def request(url, payload):
     return data
 
 
-def run(label, runs, pause=0, selected=(), native=False):
+def run(label, runs, pause=0, selected=(), native=False, lora_cache=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -104,6 +104,13 @@ def run(label, runs, pause=0, selected=(), native=False):
     )
     if native:
         env["JINA_CPU_NATIVE"] = "0" if label.startswith("ref") else "1"
+    if lora_cache:
+        env.update(
+            JINA_CPU_PACK="1",
+            JINA_HIGH_RES_BATCH_TIMER="1",
+            JINA_LORA_CACHE="resident" if label.startswith("ref") else lora_cache,
+            JINA_CPU_NATIVE=str(int(native)),
+        )
     log = RESULTS / f"{label}.server.log"
     with log.open("w") as out:
         start = time.perf_counter()
@@ -135,13 +142,17 @@ def run(label, runs, pause=0, selected=(), native=False):
             else:
                 raise RuntimeError(log.read_text(errors="replace")[-2000:])
             print(label, "startup", round(time.perf_counter() - start, 2), flush=True)
-            if native or not label.startswith("ref"):
+            if native or lora_cache or not label.startswith("ref"):
                 startup = log.read_text(errors="replace")
                 if startup.count("BF16 projections packed") != 2:
                     raise RuntimeError("Expected both packed models. See " + str(log))
+                if lora_cache and ("Hot LoRA: retrieval pinned" in startup) != (
+                    env["JINA_LORA_CACHE"] != "resident"
+                ):
+                    raise RuntimeError("Unexpected LoRA policy. See " + str(log))
                 if (
                     native
-                    and not label.startswith("ref")
+                    and (lora_cache or not label.startswith("ref"))
                     and startup.count("Jina native BF16 model check passed") != 2
                 ):
                     raise RuntimeError("Expected both native models. See " + str(log))
@@ -269,6 +280,11 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--tag", default="cpu")
     parser.add_argument(
+        "--lora-cache",
+        choices=["hot", "hot-direct"],
+        help="Compare resident and hot LoRA on the same backend (--native for both)",
+    )
+    parser.add_argument(
         "--native",
         action="store_true",
         help="Compare packed PyTorch against native kernels with identical batch timers",
@@ -291,7 +307,16 @@ if __name__ == "__main__":
     for side in ("ref", "fast"):
         label = side + "_" + args.tag
         if args.mode in ("both", side):
-            data.append(run(label, args.runs, args.pause, args.cases, args.native))
+            data.append(
+                run(
+                    label,
+                    args.runs,
+                    args.pause,
+                    args.cases,
+                    args.native,
+                    args.lora_cache,
+                )
+            )
         elif args.mode == "compare":
             data.append(json.loads((RESULTS / f"{label}.json").read_text()))
     if len(data) == 2:

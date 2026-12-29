@@ -125,6 +125,10 @@ def mixed_pairs(clients, args):
                         first_ms=statistics.median(r["first_ms"] for r in rows),
                         all_ms=statistics.median(r["all_ms"] for r in rows),
                         joined=sum(r["groups"] == [len(indices)] for r in rows),
+                        partial=sum(
+                            bool(r["groups"]) and r["groups"] != [len(indices)]
+                            for r in rows
+                        ),
                     )
                     for key, rows in samples.items()
                 },
@@ -135,6 +139,12 @@ def mixed_pairs(clients, args):
 
 def benchmark(address, models, args):
     kernels = [m.native for m in models]
+    cache = models[0].adapter_cache
+    if (
+        os.getenv("JINA_LORA_CACHE", "resident").strip().lower() != "resident"
+        and not cache
+    ):
+        raise RuntimeError("Requested LoRA cache is inactive")
     if not all(kernels):
         raise RuntimeError("Both models must pass native startup checks")
     baseline = None
@@ -217,6 +227,14 @@ def benchmark(address, models, args):
             for i in range(args.runs):
                 for task in TASKS:
                     row = {"from": last, "to": task}
+                    if cache:
+                        row["cache"] = (
+                            "pinned"
+                            if task == "retrieval"
+                            else "hit"
+                            if task == cache.current
+                            else "miss"
+                        )
                     for label in ("switched", "same"):
                         time.sleep(args.pause)
                         result, ttfb, _ = clients[0].post(payloads[task])
@@ -225,6 +243,17 @@ def benchmark(address, models, args):
                     changes.append(row)
                     last = task
             results["switch_ttfb_ms"] = changes
+            if cache:
+                for kind in ("pinned", "hit", "miss"):
+                    rows = [r for r in changes if r["cache"] == kind]
+                    if rows:
+                        print(
+                            kind,
+                            len(rows),
+                            "switch / same (ms)",
+                            statistics.median(r["switched"] for r in rows),
+                            statistics.median(r["same"] for r in rows),
+                        )
             print(
                 "switches exact",
                 {
@@ -237,6 +266,14 @@ def benchmark(address, models, args):
         if args.mixed:
             select(True)
             results["mixed"] = mixed_pairs(clients, args)
+        if cache:
+            results["lora_cache"] = dict(
+                hits=cache.hits,
+                misses=cache.misses,
+                rebuilds=cache.rebuilds,
+                direct=cache.direct,
+            )
+            print("LoRA cache", results["lora_cache"])
         if args.ccd:
             results["placement"] = kernels[0].pool.placement()
             print(results["placement"])
