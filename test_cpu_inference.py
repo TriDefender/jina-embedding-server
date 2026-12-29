@@ -17,6 +17,13 @@ from cpu_inference import _Layout, _Projection, _Weights, _distinct_rows, pack_e
 
 
 class PackedTests(unittest.TestCase):
+    def test_openmp_thread_limit(self):
+        for limit, expected in (("3", 3), ("12", 12), ("16", 12), ("", 12), ("0", 12)):
+            with patch.dict(
+                server.os.environ, JINA_TORCH_THREADS="12", OMP_THREAD_LIMIT=limit
+            ):
+                self.assertEqual(server._inference_threads(), expected)
+
     def test_duplicate_inputs_keep_width_and_mask(self):
         ids = torch.tensor([[9, 0, 0], [8, 1, 2], [9, 0, 0], [9, 0, 0]])
         mask = torch.tensor([[1, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 0]])
@@ -129,6 +136,62 @@ class PackedTests(unittest.TestCase):
 
 
 class BatchingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mixed_preserves_prompts_and_cancelled_slots(self):
+        loop = asyncio.get_running_loop()
+        requests = [
+            server._PendingEmbedRequest([text], task, prompt, 32, loop.create_future())
+            for text, task, prompt in (
+                ("a", "retrieval", "query"),
+                ("b", "retrieval", "document"),
+                ("c", "classification", None),
+            )
+        ]
+        requests[1].future.cancel()
+        with (
+            patch.object(server, "_pending_embeddings", requests),
+            patch.object(server, "_mixed_ready", True),
+            patch.object(server, "_try_mixed_sync", return_value=[1, 2, 3]) as mixed,
+            patch.object(server, "_encode_embeddings") as original,
+        ):
+            await server._flush_embedding_batch()
+            mixed.assert_called_once_with(
+                [
+                    ("retrieval", "query", "a"),
+                    ("retrieval", "document", "b"),
+                    ("classification", None, "c"),
+                ]
+            )
+            original.assert_not_called()
+            self.assertEqual(await requests[0].future, [1])
+            self.assertTrue(requests[1].future.cancelled())
+            self.assertEqual(await requests[2].future, [3])
+
+    async def test_mixed_fallback_keeps_original_batches(self):
+        loop = asyncio.get_running_loop()
+        for reason in ("unavailable", "error", "same", "multi"):
+            a, b = loop.create_future(), loop.create_future()
+            first = ["a", "b"] if reason == "multi" else ["a"]
+            second = "retrieval" if reason == "same" else "text-matching"
+            requests = [
+                server._PendingEmbedRequest(first, "retrieval", "query", 1, a),
+                server._PendingEmbedRequest(["c"], second, "query", 2, b),
+            ]
+            with (
+                patch.object(server, "_pending_embeddings", requests),
+                patch.object(server, "_mixed_ready", True),
+                patch.object(server, "_try_mixed_sync", return_value=None) as mixed,
+                patch.object(
+                    server, "_encode_embeddings", side_effect=lambda texts, _: texts
+                ) as original,
+            ):
+                if reason == "error":
+                    mixed.side_effect = RuntimeError("test")
+                await server._flush_embedding_batch()
+                self.assertEqual(await a, first)
+                self.assertEqual(await b, ["c"])
+                self.assertEqual(mixed.call_count, int(reason not in {"same", "multi"}))
+                self.assertEqual(original.await_count, 1 if reason == "same" else 2)
+
     async def test_one_timer_coalesces_requests(self):
         loop = asyncio.get_running_loop()
         for high_res in [True, False]:

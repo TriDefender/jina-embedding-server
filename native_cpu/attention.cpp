@@ -155,12 +155,13 @@ struct alignas(64) Keys {
     pair32 key[D / 2 * BLOCK];
     pair32 value[BLOCK / 2 * D];
 
-    void pack(const bf16 *k, const bf16 *v, int ks, int vs, int width, int count) {
+    template <class K, class V> void pack(K k, V v, int width, int count) {
         for (int d = 0; d < D / 2; d += 8) {
             for (int j = 0; j < count; ++j) {
+                auto src = k(j);
 #pragma GCC unroll 8
                 for (int t = d; t < d + 8; ++t)
-                    key[t * BLOCK + j] = reverse_pair(k + j * ks + 2 * t);
+                    key[t * BLOCK + j] = reverse_pair(src + 2 * t);
             }
             if (count % 64) {
                 for (int t = d; t < d + 8; ++t)
@@ -171,9 +172,10 @@ struct alignas(64) Keys {
             int size = std::min(panel(start, width), count - start);
             auto dst = value + ((start + 1) / 2) * D;
             for (int j = 0; j < size; j += 2) {
-                auto x = v + (start + j) * vs;
+                auto x = v(start + j);
+                auto y = j + 1 < size ? v(start + j + 1) : nullptr;
                 for (int d = 0; d < D; ++d)
-                    dst[(j / 2) * D + d] = (pair32(x[d]) << 16) | (j + 1 < size ? x[vs + d] : 0);
+                    dst[(j / 2) * D + d] = (pair32(x[d]) << 16) | (y ? y[d] : 0);
             }
             start += size;
         }
@@ -185,6 +187,28 @@ struct View {
     int batch, head, row;
     const bf16 *at(int b, int h, int m) const {
         return ptr + std::int64_t(b) * batch + std::int64_t(h) * head + std::int64_t(m) * row;
+    }
+};
+
+// Reranker templates live in two immutable tensors per K/V head. Pack
+// directly into the local attention workspace, even when a BF16 pair
+// straddles the template boundary. Never move the reduction boundaries.
+struct Prefix {
+    View k, v, suffix_k, suffix_v;
+    int common, limit;
+
+    void pack(Keys &dst, int head, const View &live_k, const View &live_v,
+              int prefix, int width, int count) const {
+        auto rows = [&](View base, View extra, View live) {
+            return [=](int i) {
+                if (i < common)
+                    return base.at(0, head, i);
+                if (i < prefix)
+                    return extra.at(0, head, i - common);
+                return live.at(0, head, i - prefix);
+            };
+        };
+        dst.pack(rows(k, suffix_k, live_k), rows(v, suffix_v, live_v), width, count);
     }
 };
 
@@ -220,6 +244,30 @@ void attend(Scratch &s, const bf16 *q, int stride, const Keys *packed, bf16 *out
 int chunk_size(int batch, int blocks, int threads) {
     return std::min(batch, std::max(1, std::min(8 / blocks, (threads + KV - 1) / KV)));
 }
+
+// A later causal tile has more keys to visit. Assign it first to the
+// least-loaded local core. Both L3 groups can share the same immutable plan.
+// Each query still visits all KV panels in the original order.
+struct Plan {
+    int head[6];
+    short next[Q * ((8192 + TILE - 1) / TILE)];
+
+    void build(int heads, int rows, int prefix, int tiles) {
+        int load[6]{};
+        std::fill_n(head, 6, -1);
+        for (int t = tiles - 1; t >= 0; --t) {
+            const int height = std::min(TILE, rows - t * TILE);
+            const int cost = height * (prefix + t * TILE + height + 32);
+            for (int h = 0; h < heads; ++h) {
+                int core = int(std::min_element(load, load + 6) - load);
+                load[core] += cost;
+                int job = h * tiles + t;
+                next[job] = short(head[core]);
+                head[core] = job;
+            }
+        }
+    }
+};
 } // namespace
 
 // Caller-owned workspace is reused across the layers of ONE request.
@@ -235,11 +283,16 @@ JINA_API int jina_workspace(int batch, int length, int threads) noexcept {
 // The binding handles the last partial 16-column softmax with ATen.
 JINA_API int jina_attention(View q, View k, View v, bf16 *out, int batch, int rows, int prefix,
                             int width, int out_rows, int threads, void *workspace,
-                            int bytes) noexcept {
+                            int bytes, Team *team, const Prefix *cache) noexcept {
     if (!q.ptr || !k.ptr || !v.ptr || !out || batch < 1 || batch > 1024 || width < 16 ||
         width > 8192 || prefix < 0 || prefix >= width || rows < 1 ||
         rows > (width & ~15) - prefix || out_rows < rows || out_rows > width - prefix ||
         threads < 1 || threads > 64)
+        return 1;
+    if (cache && (!team || batch != 1 || !cache->k.ptr || !cache->v.ptr ||
+                  cache->common < 1 || prefix < cache->common || prefix > cache->limit ||
+                  prefix > BLOCK || (prefix > cache->common &&
+                                     (!cache->suffix_k.ptr || !cache->suffix_v.ptr))))
         return 1;
     const int blocks = (prefix + rows + BLOCK - 1) / BLOCK;
     const int chunk = chunk_size(batch, blocks, threads);
@@ -251,20 +304,44 @@ JINA_API int jina_attention(View q, View k, View v, bf16 *out, int batch, int ro
     auto scratch = reinterpret_cast<Scratch *>(keys + chunk * KV * blocks);
     std::uninitialized_default_construct_n(keys, chunk * KV * blocks);
     std::uninitialized_default_construct_n(scratch, threads);
+    Plan plan;
+    int ng = groups(team);
+    int local_heads = Q / ng;
+    if (team && (threads != 6 * ng || chunk * local_heads > Q))
+        return 1;
+    int last_size = 0;
     for (int first = 0; first < batch; first += chunk) {
         const int size = std::min(chunk, batch - first);
-        parallel(threads, [&](int tid, int nt) {
-            for (int job = tid; job < size * KV * blocks; job += nt) {
-                int b = job / (KV * blocks), h = (job / blocks) % KV,
-                    start = (job % blocks) * BLOCK;
-                keys[job].pack(k.at(first + b, h, start), v.at(first + b, h, start), k.row, v.row,
-                               std::min(BLOCK, width - start),
-                               std::min(BLOCK, prefix + rows - start));
+        if (team && size != last_size) {
+            plan.build(size * local_heads, rows, prefix, tiles);
+            last_size = size;
+        }
+        auto pack = [&](int tid, int nt) {
+            const int local = KV / ng;
+            const int workers = nt / ng;
+            for (int job = tid % workers; job < size * local * blocks; job += workers) {
+                int b = job / (local * blocks);
+                int h = (tid / workers) * local + (job / blocks) % local;
+                int start = (job % blocks) * BLOCK;
+                auto &dst = keys[(b * KV + h) * blocks + job % blocks];
+                int logical = std::min(BLOCK, width - start);
+                int count = std::min(BLOCK, prefix + rows - start);
+                if (cache && start == 0) {
+                    cache->pack(dst, h, k, v, prefix, logical, count);
+                } else {
+                    int offset = cache ? start - prefix : start;
+                    auto kp = k.at(first + b, h, offset), vp = v.at(first + b, h, offset);
+                    dst.pack([&](int i) { return kp + i * k.row; },
+                             [&](int i) { return vp + i * v.row; }, logical, count);
+                }
             }
-        });
-        parallel(threads, [&](int tid, int nt) {
-            for (int job = tid; job < size * Q * tiles; job += nt) {
-                int h = (job / tiles) % Q, b = job / (tiles * Q), start = (job % tiles) * TILE;
+        };
+        auto consume = [&](int tid, int nt) {
+            int first_job = team ? plan.head[tid % 6] : tid;
+            for (int job = first_job; job >= 0 && job < size * local_heads * tiles;
+                 job = team ? plan.next[job] : job + nt) {
+                int h = (job / tiles) % local_heads + (tid / (nt / ng)) * local_heads;
+                int b = job / (tiles * local_heads), start = (job % tiles) * TILE;
                 auto packed = keys + (b * KV + h / 2) * blocks;
                 int end = std::min(start + TILE, rows);
                 while (start < end) {
@@ -275,7 +352,13 @@ JINA_API int jina_attention(View q, View k, View v, bf16 *out, int batch, int ro
                     start += count;
                 }
             }
-        });
+        };
+        if (team && rows >= 128 && rows <= 512)
+            local_phases(team, threads, pack, consume);
+        else {
+            parallel(team, threads, pack);
+            parallel(team, threads, consume);
+        }
     }
     return 0;
 }

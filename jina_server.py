@@ -27,7 +27,15 @@ import platform
 # =============================================================================
 # CPU-serving defaults measured on the local 12-core Ryzen 9 9900X. Environment
 # overrides keep the same tuning surface available on different CPU topologies.
-MAX_THREADS = max(1, int(os.environ.get("JINA_TORCH_THREADS", "12")))
+def _inference_threads():
+    requested = max(1, int(os.environ.get("JINA_TORCH_THREADS", "12")))
+    # A smaller OpenMP team than oneDNN expects can leave output tiles
+    # unwritten. Set a consistent thread count before importing torch.
+    limit = os.getenv("OMP_THREAD_LIMIT", "").strip()
+    return min(requested, int(limit)) if limit.isdecimal() and int(limit) else requested
+
+
+MAX_THREADS = _inference_threads()
 TORCH_INTEROP_THREADS = max(
     1, int(os.environ.get("JINA_TORCH_INTEROP_THREADS", "2"))
 )
@@ -180,6 +188,7 @@ reranker_executor: ThreadPoolExecutor | None = None
 _merge_thread: threading.Thread | None = None
 reranker_lock = threading.Lock()  # Protects reranker_model._block_size mutations
 embedding_lock = threading.Lock()  # custom_st and PEFT share mutable adapter state
+_mixed_ready = False
 
 # In-memory storage for Files and Batches
 files_storage: Dict[str, Dict[str, Any]] = {}  # file_id -> file metadata + content
@@ -450,6 +459,42 @@ async def _rerank_documents(
     )
 
 
+def _try_mixed_sync(inputs):
+    from cpu_inference import encode_mixed
+
+    with embedding_lock:
+        return encode_mixed(embedding_model, inputs)
+
+
+async def _check_mixed():
+    """Confirm tokenization, prompts, LoRA routing and the full output path."""
+    if os.getenv("JINA_CPU_CCD_BATCH", "0") != "1":
+        return False
+    samples = [
+        ("retrieval", "query", "What is machine learning?"),
+        ("text-matching", None, "上海港"),
+        ("clustering", "document", "Air freight and shipping"),
+        ("classification", "query", "cargo 📦"),
+    ]
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(
+            embedding_executor, _try_mixed_sync, samples
+        )
+        if result is None:
+            return False
+        for (task, prompt, text), value in zip(samples, result, strict=True):
+            options = dict(task=task, normalize_embeddings=True, convert_to_numpy=False)
+            if prompt is not None:
+                options["prompt_name"] = prompt
+            reference = await _encode_embeddings([text], options)
+            if not torch.equal(value, reference[0]):
+                raise RuntimeError("mixed LoRA output mismatch")
+        return True
+    except Exception as exc:
+        print(f"      [WARN] Mixed LoRA disabled: {exc}")
+        return False
+
+
 async def _flush_embedding_batch():
     """Drain pending requests, group by (task, prompt_name), batch-encode."""
     global _pending_embeddings
@@ -464,6 +509,27 @@ async def _flush_embedding_batch():
     for req in batch:
         key = (req.task, req.prompt_name)
         groups.setdefault(key, []).append(req)
+
+    # Keep every existing same-task batch intact. Do not wait for partners.
+    if (
+        _mixed_ready
+        and 2 <= len(batch) <= 4
+        and len(batch) == len(groups)
+        and all(len(r.texts) == 1 for r in batch)
+    ):
+        inputs = [(r.task, r.prompt_name, r.texts[0]) for r in batch]
+        try:
+            values = await asyncio.get_running_loop().run_in_executor(
+                embedding_executor, _try_mixed_sync, inputs
+            )
+        except Exception:
+            # A failed group should not fail unrelated requests.
+            values = None
+        if values is not None and len(values) == len(batch):
+            for req, value in zip(batch, values):
+                if not req.future.done():
+                    req.future.set_result([value])
+            return
 
     for (task, prompt_name), reqs in groups.items():
         try:
@@ -541,7 +607,7 @@ async def _safe_flush():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Load models on startup."""
-    global embedding_model, reranker_model, _batch_flush_lock
+    global embedding_model, reranker_model, _batch_flush_lock, _mixed_ready
     global embedding_executor, reranker_executor, _merge_thread
 
     stage_t0 = time.perf_counter()
@@ -799,6 +865,9 @@ async def lifespan(app: FastAPI):
         )
     except Exception:
         pass
+    _mixed_ready = await _check_mixed()
+    if _mixed_ready:
+        print("      [OK] Mixed LoRA batch check passed")
     print("      [OK] Models pre-warmed")
     stage("warmup done")
 
@@ -813,6 +882,7 @@ async def lifespan(app: FastAPI):
     finally:
         # Cleanup
         print("Shutting down...")
+        _mixed_ready = False
         if embedding_executor is not None:
             embedding_executor.shutdown(wait=True, cancel_futures=False)
             embedding_executor = None

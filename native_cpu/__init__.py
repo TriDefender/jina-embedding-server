@@ -6,6 +6,7 @@ import ctypes as ct
 import logging
 import os
 import sys
+import weakref
 from functools import lru_cache
 
 import torch
@@ -14,6 +15,7 @@ from torch.nn import functional as F
 _LOG = logging.getLogger("uvicorn.error")
 _PTR = ct.c_void_p
 _INT = ct.c_int
+MAX_CCD_WIDTH = 1024
 
 
 class _View(ct.Structure):
@@ -22,6 +24,52 @@ class _View(ct.Structure):
     @classmethod
     def of(cls, x):
         return cls(x.data_ptr(), *x.stride()[:3])
+
+
+def _attention_view(x):
+    return (
+        x.device.type == "cpu"
+        and x.dtype == torch.bfloat16
+        and x.layout == torch.strided
+        and x.stride(-1) == 1
+        and min(x.stride()) >= 0
+        and max(x.stride()) < 1 << 31
+        and x.stride(2) < 1 << 18
+        and not x.is_neg()
+    )
+
+
+class Prefix(ct.Structure):
+    """Read-only template views. Keep the underlying tensors alive."""
+
+    _fields_ = [
+        ("k", _View),
+        ("v", _View),
+        ("suffix_k", _View),
+        ("suffix_v", _View),
+        ("common", _INT),
+        ("limit", _INT),
+    ]
+
+    def __init__(self, base, suffix=None):
+        super().__init__()
+        self.owners = base, suffix
+        for kv in (base, suffix):
+            if kv is None:
+                continue
+            k, v = kv
+            if (
+                k.ndim != 4
+                or k.shape != (1, 8, k.size(2), 128)
+                or k.shape != v.shape
+                or not all(_attention_view(t) for t in kv)
+            ):
+                raise ValueError("invalid K/V template")
+        self.k, self.v = map(_View.of, base)
+        self.common = self.limit = base[0].size(2)
+        if suffix is not None:
+            self.suffix_k, self.suffix_v = map(_View.of, suffix)
+            self.limit += suffix[0].size(2)
 
 
 def _plain(t):
@@ -78,6 +126,36 @@ class Panels(ct.Structure):
                 self.b[i] = _packed_ptr(w, n, 32)
 
 
+class _Segments(ct.Structure):
+    _fields_ = [("panels", _PTR * 4), ("end", _INT * 4), ("count", _INT)]
+
+
+class Adapters:
+    """Request-local row boundaries, including one pooled row per request."""
+
+    def __init__(self, names, lengths):
+        self.names = tuple(names)
+        if not 2 <= len(names) <= 4 or len(lengths) != len(names) or min(lengths) < 2:
+            raise ValueError("expected two to four multi-token sequences")
+        self.tokens = _Segments()
+        self.pooled = _Segments()
+        self.tokens.count = self.pooled.count = len(names)
+        total = 0
+        for i, length in enumerate(lengths):
+            total += length
+            self.tokens.end[i] = total
+            self.pooled.end[i] = i + 1
+
+    def project(self, backend, x, panels, **kwargs):
+        spec = self.pooled if x.size(1) == len(self.names) else self.tokens
+        for i, name in enumerate(self.names):
+            spec.panels[i] = ct.addressof(panels[name])
+        result = backend.project(x, panels[self.names[0]], segments=spec, **kwargs)
+        if result is None:
+            raise RuntimeError("unsupported mixed LoRA projection")
+        return result
+
+
 class Workspace:
     """Private to a forward pass. No shared mutable scratch between requests."""
 
@@ -90,34 +168,117 @@ class Workspace:
         return self.storage
 
 
+class _Pool:
+    """Layout and counters for the existing OpenMP pool, shared by both models."""
+
+    def __init__(self, dll):
+        create = dll.jina_create
+        create.argtypes, create.restype = [], _PTR
+        destroy = dll.jina_destroy
+        destroy.argtypes, destroy.restype = [_PTR], None
+        self._location = dll.jina_location
+        self._location.argtypes, self._location.restype = [_PTR, _INT], _INT
+        self._counter = dll.jina_count
+        self._counter.argtypes, self._counter.restype = [_PTR, _INT], ct.c_uint64
+        self.ptr = create()
+        if not self.ptr:
+            raise RuntimeError(
+                "expected two six-core L3 groups and a fixed 12-thread OpenMP team"
+            )
+        self._cleanup = weakref.finalize(self, destroy, self.ptr)
+        if -1 in self.locations():
+            raise RuntimeError("incomplete worker layout")
+        # SiLU's input and output are both BF16. Use the running build's
+        # exact function at all 65536 input bit patterns, not an approximation.
+        values = torch.arange(65536, device="cpu", dtype=torch.int32)
+        self.silu = F.silu(values.short().view(torch.bfloat16)).float()
+
+    def locations(self):
+        return tuple(self._location(self.ptr, i) for i in range(12))
+
+    def placement(self):
+        """Observe actual placement, including cross-group spill or migration."""
+        return dict(
+            locations=self.locations(),
+            slots=self._counter(self.ptr, 0),
+            off_group=self._counter(self.ptr, 1),
+        )
+
+
 class Backend:
     """Stateless, synchronous calls. Retain Python owners of all C++ buffers."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, ccd=False):
         dll = ct.CDLL(str(path))
+        # A second binding to the same DLL. Both paths borrow the same model
+        # weights. The per-request selection never changes shared state.
+        self.regular = Backend(path) if ccd else None
+        self.pool = _Pool(dll) if ccd else None
+        self.team = self.pool.ptr if ccd else None
+        self.fixed_threads = 12 if ccd else None
         self._attention = dll.jina_attention
-        self._attention.argtypes = [_View] * 3 + [_PTR] + [_INT] * 6 + [_PTR, _INT]
+        self._attention.argtypes = (
+            [_View] * 3 + [_PTR] + [_INT] * 6 + [_PTR, _INT, _PTR, ct.POINTER(Prefix)]
+        )
         self._attention.restype = _INT
         self._workspace = dll.jina_workspace
         self._workspace.argtypes = [_INT, _INT, _INT]
         self._workspace.restype = _INT
         self._project = dll.jina_project
-        self._project.argtypes = [ct.POINTER(Panels), _PTR, _PTR, _INT, _INT]
+        self._project.argtypes = [
+            ct.POINTER(Panels),
+            _PTR,
+            _PTR,
+            _INT,
+            _INT,
+            _PTR,
+            _PTR,
+            _PTR,
+            ct.POINTER(_Segments),
+        ]
         self._project.restype = _INT
         self._norm = dll.jina_norm
-        self._norm.argtypes = [_PTR] * 3 + [_INT, ct.c_float, _INT]
+        self._norm.argtypes = [_PTR] * 3 + [_INT, ct.c_float, _INT, _PTR]
         self._norm.restype = _INT
         self._rope = dll.jina_rope
-        self._rope.argtypes = [_PTR] * 5 + [_INT, _INT, ct.c_float, _INT]
+        self._rope.argtypes = [_PTR] * 5 + [_INT, _INT, ct.c_float, _INT, _PTR]
         self._rope.restype = _INT
 
-    def project(self, x, panels):
+    def for_width(self, width):
+        # Keep long prompts on the existing native/OpenMP path. Intermittent
+        # differences at 1154 tokens are still under investigation.
+        if self.regular is not None and width > MAX_CCD_WIDTH:
+            return self.regular
+        return self
+
+    def project(self, x, panels, *, residual=None, activate=False, segments=None):
         rows = x.numel() // panels.k
-        if not 1 <= rows <= 128 or x.size(-1) != panels.k or not _plain(x):
+        if (
+            not 1 <= rows <= (8192 if self.pool else 128)
+            or x.size(-1) != panels.k
+            or not _plain(x)
+        ):
             return None
-        y = x.new_empty((*x.shape[:-1], panels.n))
+        if activate and (not self.pool or panels.n != 6144):
+            return None
+        if residual is not None and (
+            not self.pool
+            or panels.n != 1024
+            or not _plain(residual)
+            or residual.shape != (*x.shape[:-1], panels.n)
+        ):
+            return None
+        y = x.new_empty((*x.shape[:-1], 3072 if activate else panels.n))
         status = self._project(
-            panels, x.data_ptr(), y.data_ptr(), rows, torch.get_num_threads()
+            panels,
+            x.data_ptr(),
+            y.data_ptr(),
+            rows,
+            self.fixed_threads or torch.get_num_threads(),
+            self.team,
+            residual.data_ptr() if residual is not None else None,
+            self.pool.silu.data_ptr() if activate else None,
+            segments,
         )
         return None if status else y
 
@@ -136,7 +297,8 @@ class Backend:
                 out.data_ptr(),
                 x.numel() // 1024,
                 module.variance_epsilon,
-                torch.get_num_threads(),
+                self.fixed_threads or torch.get_num_threads(),
+                self.team,
             )
             if not status:
                 return out
@@ -166,39 +328,31 @@ class Backend:
             qkv.numel() // 4096,
             cos.size(1),
             q_norm.variance_epsilon,
-            torch.get_num_threads(),
+            self.fixed_threads or torch.get_num_threads(),
+            self.team,
         )
         return not status
 
-    def attention(self, q, k, v, prefix=0, width=None, workspace=None):
+    def attention(self, q, k, v, prefix=0, width=None, workspace=None, *, cache=None):
         """Causal SDPA on query rows [prefix, prefix + qlen), or None to fall back."""
         if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
             return None
         batch, heads, length, dim = q.shape
+        available = k.size(2) + (prefix if cache is not None else 0)
         if width is None:
-            width = k.size(2)
+            width = available
         if (
             heads != 16
             or dim != 128
             or not 1 <= batch <= 1024
             or not 16 <= width <= 8192
-            or not 0 <= prefix < prefix + length <= k.size(2) <= width
+            or not 0 <= prefix < prefix + length <= available <= width
             or k.shape != (batch, 8, k.size(2), 128)
             or k.shape != v.shape
         ):
             return None
-        for x in (q, k, v):
-            if (
-                x.device.type != "cpu"
-                or x.dtype != torch.bfloat16
-                or x.layout != torch.strided
-                or x.stride(-1) != 1
-                or min(x.stride()) < 0
-                or max(x.stride()) >= 1 << 31
-                or x.stride(2) >= 1 << 18
-                or x.is_neg()
-            ):
-                return None
+        if not all(_attention_view(x) for x in (q, k, v)):
+            return None
         # PyTorch uses scalar exp for a partial final 16-column vector. Only
         # queries that actually see one of those keys need that reference path.
         rows = length
@@ -207,9 +361,9 @@ class Backend:
             # Preserve the short GEMM variant for a partial final query tile.
             tail = min(width % tile, 16)
             rows = width - tail - prefix
-        if rows <= 0:
+        if rows <= 0 or (cache is not None and rows != length):
             return None
-        threads = min(64, torch.get_num_threads())
+        threads = self.fixed_threads or min(64, torch.get_num_threads())
         size = self._workspace(batch, prefix + rows, threads)
         scratch = (workspace or Workspace()).reserve(size)
         dst = torch.empty((batch, length, heads, dim), device="cpu", dtype=q.dtype)
@@ -226,6 +380,8 @@ class Backend:
             threads,
             scratch.data_ptr(),
             scratch.nbytes,
+            self.team,
+            cache,
         )
         if status:
             return None
@@ -252,8 +408,13 @@ class Backend:
     @torch.inference_mode()
     def check(self):
         """Check reduction order and GQA against this process's actual ATen."""
+        if self.regular is not None:
+            self.regular.check()
         gen = torch.Generator(device="cpu").manual_seed(384751)
-        for width, prefix, crop in ((143, 96, 13), (259, 0, 0), (529, 0, 0)):
+        cases = [(143, 96, 13), (259, 0, 0), (529, 0, 0)]
+        if self.team:
+            cases.extend(((539, 117, 13), (MAX_CCD_WIDTH, 0, 0)))
+        for width, prefix, crop in cases:
             q, k, v = (
                 torch.randn(1, width, h, 128, generator=gen, device="cpu")
                 .bfloat16()
@@ -267,8 +428,27 @@ class Backend:
             result = self.attention(
                 q[:, :, prefix:end], k[:, :, :end], v[:, :, :end], prefix, width
             )
-            if result is None or not torch.equal(result, ref):
+            if result is None or not torch.equal(
+                result.view(torch.int16), ref.view(torch.int16)
+            ):
                 raise RuntimeError(f"BF16 attention check failed at {width} tokens")
+            if self.team and prefix > 96:
+                cache = Prefix(
+                    (k[:, :, :96], v[:, :, :96]),
+                    (k[:, :, 96:prefix], v[:, :, 96:prefix]),
+                )
+                result = self.attention(
+                    q[:, :, prefix:end],
+                    k[:, :, prefix:end],
+                    v[:, :, prefix:end],
+                    prefix,
+                    width,
+                    cache=cache,
+                )
+                if result is None or not torch.equal(
+                    result.view(torch.int16), ref.view(torch.int16)
+                ):
+                    raise RuntimeError("BF16 template attention check failed")
 
 
 def supported():
@@ -295,21 +475,41 @@ def supported():
     )
 
 
-@lru_cache(maxsize=1)
-def _load():
+@lru_cache(maxsize=2)
+def _load(allow_ccd=True):
     from .build import library_path
 
     path = library_path()
     if not path.exists():
         _LOG.info("Jina native DLL missing. Using packed PyTorch kernels.")
         return None
+    ccd = allow_ccd and os.getenv("JINA_CPU_CCD", "0").strip().lower() in {
+        "1",
+        "true",
+        "on",
+    }
+    if ccd and torch.get_num_threads() == 12:
+        try:
+            backend = Backend(path, ccd=True)
+            backend.check()
+            _LOG.info("Jina native BF16 self-test passed (%s)", path.name)
+            _LOG.info(
+                "Jina native CCD workers sampled on LPs %s", backend.pool.locations()
+            )
+            return backend
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.warning(
+                "CCD unavailable. Retrying native kernels with OpenMP: %s", exc
+            )
+    elif ccd:
+        _LOG.warning("CCD requires 12 inference threads. Keeping native OpenMP.")
     backend = Backend(path)
     backend.check()
     _LOG.info("Jina native BF16 self-test passed (%s)", path.name)
     return backend
 
 
-def configure():
+def configure(*, allow_ccd=True):
     """Return (use compact queries, optional native backend). No runtime build."""
     mode = os.getenv("JINA_CPU_NATIVE", "0").strip().lower()
     if mode not in {"1", "true", "on", "torch"}:
@@ -322,7 +522,7 @@ def configure():
             return False, None
         if mode == "torch":
             return True, None
-        backend = _load()
+        backend = _load(allow_ccd)
         return backend is not None, backend
     except (OSError, AttributeError, RuntimeError, ValueError, ct.ArgumentError) as exc:
         _LOG.warning("Jina native kernels disabled, using packed PyTorch: %s", exc)

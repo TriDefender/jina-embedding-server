@@ -41,19 +41,41 @@ void __kmpc_fork_call(Location *, int, Microtask, ...);
 int __kmpc_global_thread_num(Location *);
 void __kmpc_push_num_threads(Location *, int, int);
 int omp_get_num_threads();
+int omp_get_dynamic();
 }
 
 template <class F> void dispatch(int *, int *tid, F *fn) noexcept {
     (*fn)(*tid, omp_get_num_threads());
 }
 
-template <class F> inline void parallel(int threads, F fn) noexcept {
+// CCD scheduling borrows this same OpenMP team. It only changes work
+// assignment, never process-wide affinity or global thread settings.
+struct Team;
+using Job = void (*)(void *, int, int);
+bool submit(Team *, int, Job, void *, Job = nullptr, void * = nullptr) noexcept;
+int groups(const Team *) noexcept;
+
+template <class F> void execute(void *arg, int id, int n) noexcept {
+    (*static_cast<F *>(arg))(id, n);
+}
+
+template <class F> inline void parallel(Team *team, int threads, F fn) noexcept {
     if (threads == 1) {
         fn(0, 1);
         return;
     }
+    if (team && submit(team, threads, execute<F>, &fn))
+        return;
     static Location loc{0, 2, 0, 0, ";jina;parallel;1;1;;"};
     __kmpc_push_num_threads(&loc, __kmpc_global_thread_num(&loc), threads);
     __kmpc_fork_call(&loc, 1, reinterpret_cast<Microtask>(&dispatch<F>), &fn);
+}
+
+template <class F, class G>
+inline void local_phases(Team *team, int threads, F first, G second) noexcept {
+    if (team && submit(team, threads, execute<F>, &first, execute<G>, &second))
+        return;
+    parallel(team, threads, first);
+    parallel(team, threads, second);
 }
 } // namespace jina
