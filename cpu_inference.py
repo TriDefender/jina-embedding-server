@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import mmap
 import os
 import sys
@@ -17,6 +18,8 @@ from torch import nn
 from torch.nn import functional as F
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 from transformers.modeling_outputs import BaseModelOutputWithPast
+
+from native_cpu import Panels, Workspace, configure
 
 
 def pack_embedding(transformer):
@@ -38,9 +41,9 @@ def pack_reranker(model):
     model._ensure_tokenizer()
     formatter = sys.modules[type(model).__module__].format_docs_prompts_func
 
-    def prompt_ids(count):
+    def prompt_ids(count, query="Q"):
         prompt = formatter(
-            "Q", ["D"] * count, special_tokens=model.special_tokens, no_thinking=True
+            query, ["D"] * count, special_tokens=model.special_tokens, no_thinking=True
         )
         return model._tokenizer([prompt], return_tensors="pt").input_ids
 
@@ -55,6 +58,19 @@ def pack_reranker(model):
         and all(token not in first[:, :96] for token in markers)
     ):
         candidate.prime(first, 96)
+        if candidate.native:
+            # Only fixed templates, created before accepting any request.
+            # Bound the extra cache even if users vary the document count.
+            suffixes = []
+            for count in (1, 2, 3, 4, 8, 16):
+                a, b = prompt_ids(count), prompt_ids(count, "猫")
+                limit = min(128, a.size(1), b.size(1))
+                diff = (a[:, :limit] != b[:, :limit]).nonzero()
+                if diff.numel() and torch.equal(a[:, :96], candidate.prefix_ids):
+                    end = int(diff[0, 1])
+                    if end > 96 and all(t not in a[:, :end] for t in markers):
+                        suffixes.append(a[0, 96:end])
+            candidate.prime_suffixes(suffixes)
     # The projector and tied lm_head can keep the original file mapping live.
     # The service forward only uses the projector and never computes LM logits.
     projector = copy.deepcopy(model.projector)
@@ -127,6 +143,7 @@ class _Projection:
         )
         self.sizes = [m.out_features for m in modules]
         self.adapters = {}
+        self.panels = {}
         for task in tasks:
             for m in modules:
                 if (
@@ -145,15 +162,32 @@ class _Projection:
             bs = [_pack([m.lora_B[task].weight]) for m in modules]
             self.adapters[task] = a, bs
 
-    def __call__(self, x, task):
+    def bind(self):
+        if self.adapters:
+            self.panels = {
+                task: Panels(self.weight, self.sizes, a, bs)
+                for task, (a, bs) in self.adapters.items()
+            }
+        else:
+            self.panels[None] = Panels(self.weight, self.sizes)
+
+    def project(self, x, task, native=None):
+        if native is not None:
+            result = native.project(x, self.panels[task])
+            if result is not None:
+                return result
         y = _linear(x, self.weight)
-        parts = y.split(self.sizes, -1) if len(self.sizes) > 1 else (y,)
         if task is not None:
+            parts = y.split(self.sizes, -1) if len(self.sizes) > 1 else (y,)
             a, bs = self.adapters[task]
             low = _linear(x, a)
             for out, h, b in zip(parts, low.chunk(len(parts), -1), bs):
                 out.add_(_linear(h.contiguous(), b))
-        return parts if len(parts) > 1 else y
+        return y
+
+    def __call__(self, x, task, native=None):
+        y = self.project(x, task, native)
+        return y.split(self.sizes, -1) if len(self.sizes) > 1 else y
 
 
 class _Layer:
@@ -171,40 +205,102 @@ class _Layer:
         self.gate_up = _Projection(weights, tasks, mlp, b, "gate_proj", "up_proj")
         self.down = _Projection(weights, tasks, mlp, b, "down_proj")
         self.prefix = None
+        self.suffixes = None
 
-    def __call__(self, x, task, rope, prefix, save, layout, select=None):
-        q, k, v = self.qkv(self.pre(x), task)
+    def __call__(self, x, task, rope, attention, save, select=None):
+        native = attention.native
+        pre = native.norm(x, self.pre) if native else self.pre(x)
+        qkv = self.qkv.project(pre, task, native)
+        del pre
+        rotated = native and native.rotate(qkv, self.q_norm, self.k_norm, rope)
         heads = (*x.shape[:2], -1, 128)
-        q = self.q_norm(q.view(heads)).transpose(1, 2)
-        k = self.k_norm(k.view(heads)).transpose(1, 2)
-        v = v.view(heads).transpose(1, 2)
-        q, k = apply_rotary_pos_emb(q, k, *rope)
-        if save:
+        q, k, v = (part.view(heads) for part in qkv.split(self.qkv.sizes, -1))
+        if not rotated:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if not rotated:
+            q, k = apply_rotary_pos_emb(q, k, *rope)
+        if attention.prefix:
+            if save:
+                self.suffixes = (k.clone(), v.clone())
+            k, v = attention.with_prefix(self.prefix, self.suffixes, k, v)
+        elif save:
             self.prefix = (k[:, :, :save].clone(), v[:, :, :save].clone())
-        if prefix:
-            # Retain the original causal SDPA shape and reduction order.
-            q = F.pad(q, (0, 0, prefix, 0))
-            k = torch.cat((self.prefix[0], k), dim=2)
-            v = torch.cat((self.prefix[1], v), dim=2)
-        if layout is not None:
-            y = layout.attention(q, k, v)
-        else:
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-            y = y.transpose(1, 2).flatten(2)[:, prefix:]
+        y = attention(q, k, v)
+        # Free prompt-sized buffers before the much wider gate/up projection.
+        del qkv, q, k, v
         # Once the last attention has seen the entire context, the remaining
         # operations are position-wise. Only pooling / scoring rows are needed.
         if select is not None:
             x = x.flatten(0, 1).index_select(0, select)[None]
             y = y.flatten(0, 1).index_select(0, select)[None]
-        x = x + self.o(y, task)
-        gate, up = self.gate_up(self.post(x), task)
-        return x + self.down(F.silu(gate).mul_(up), task)
+        x = x + self.o(y, task, native)
+        del y
+        post = native.norm(x, self.post) if native else self.post(x)
+        gate, up = self.gate_up(post, task, native)
+        del post
+        return x + self.down(F.silu(gate).mul_(up), task, native)
+
+
+class _Attention:
+    """Plan once per prompt. The cached rerank prefix contains K/V only."""
+
+    def __init__(self, width, prefix, compact, native, variant=None):
+        self.width = width
+        self.prefix = prefix
+        self.native = native
+        self.variant = variant
+        self.workspace = Workspace()
+        self.skip = 0
+        self.mask = None
+        if compact and prefix == 96 and self.native is None:
+            # Drop whole query tiles, keeping ATen's original tile size.
+            if width < 192:
+                self.skip = 96
+            elif 256 <= width <= 512:
+                self.skip = 64
+            if self.skip:
+                self.mask = torch.full(
+                    (width - self.skip, width), -torch.inf, dtype=torch.float32
+                ).triu_(1 + self.skip)
+
+    def with_prefix(self, base, suffixes, k, v):
+        def attach(i, x):
+            common = base[i].expand(x.size(0), -1, -1, -1)
+            if self.variant is None:
+                return torch.cat((common, x), 2)
+            extra = self.prefix - common.size(2)
+            fixed = suffixes[i][self.variant : self.variant + 1, :, :extra]
+            return torch.cat((common, fixed, x), 2)
+
+        return attach(0, k), attach(1, v)
+
+    def __call__(self, q, k, v):
+        if self.native is not None and self.width >= 32:
+            y = self.native.attention(q, k, v, self.prefix, self.width, self.workspace)
+            if y is not None:
+                return y.transpose(1, 2).flatten(2)
+        # Preserve both logical widths in the reference SDPA. Trailing keys
+        # after the last scoring marker are never visible to a retained row.
+        start = self.prefix - self.skip
+        tail = self.width - k.size(2)
+        length = q.size(2)
+        if tail:
+            k, v = (F.pad(t, (0, 0, 0, tail)) for t in (k, v))
+        if start or tail:
+            q = F.pad(q, (0, 0, start, tail))
+        y = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=self.mask, is_causal=not self.skip, enable_gqa=True
+        )
+        return y[:, :, start : start + length].transpose(1, 2).flatten(2)
 
 
 class _Layout:
     """Right-padded batches. Keep projections compact across all 28 layers."""
 
-    def __init__(self, mask):
+    prefix = 0
+
+    def __init__(self, mask, compact=False, native=None):
         self.rows = mask.flatten().nonzero().flatten()
         lengths = mask.sum(1)
         self.last = lengths.cumsum(0) - 1
@@ -214,26 +310,70 @@ class _Layout:
         # Keep complete CPU SDPA key tiles. Simply removing all padding from
         # attention changes BF16 reductions, even with an identical causal mask.
         groups = {}
-        for row, length in enumerate(lengths.tolist()):
+        sizes = lengths.tolist()
+        self.width = mask.size(1)
+        self.native = native
+        self.sizes = sizes
+        self.workspace = Workspace()
+        for row, length in enumerate(sizes):
             width = 128 if length <= 64 else ((length + 511) // 512) * 512
             width = min(mask.size(1), width)
             groups.setdefault(width, []).append(row)
         self.groups = []
         for width, batch in groups.items():
             indices = gather[batch, :width].flatten()
-            valid = mask[batch, :width].flatten().nonzero().flatten()
-            self.groups.append((len(batch), width, indices, valid, indices[valid]))
+            qlen = width
+            if compact:
+                tile, floor = (
+                    (32, 32)
+                    if width < 192
+                    else (64, 192)
+                    if width < 768
+                    else (256, 768)
+                )
+                longest = max(sizes[i] for i in batch)
+                qlen = min(width, max(floor, (longest + tile - 1) // tile * tile))
+            query = indices.view(len(batch), width)[:, :qlen].reshape(-1)
+            valid = mask[batch, :qlen].flatten().nonzero().flatten()
+            self.groups.append((len(batch), query, indices, valid, query[valid]))
+
+    def __call__(self, q, k, v):
+        if self.native is not None and self.width >= 32 and min(self.sizes) > 0:
+            # All three inputs are already compact. Retain the original key
+            # reduction panels without expanding any padding in memory.
+            outputs = []
+            start = 0
+            for size in self.sizes:
+                stop = start + size
+                y = self.native.attention(
+                    q[:, :, start:stop],
+                    k[:, :, start:stop],
+                    v[:, :, start:stop],
+                    width=self.width,
+                    workspace=self.workspace,
+                )
+                if y is None:
+                    break
+                outputs.append(y.transpose(1, 2).flatten(2))
+                start = stop
+            else:
+                return torch.cat(outputs, 1)
+        return self.attention(q, k, v)
 
     def attention(self, q, k, v):
         output = None
-        for count, width, indices, valid, dest in self.groups:
+        for count, query, indices, valid, dest in self.groups:
 
-            def expand(h):
-                expanded = h[0].transpose(0, 1).index_select(0, indices)
-                return expanded.view(count, width, *expanded.shape[1:]).transpose(1, 2)
+            def expand(h, rows):
+                expanded = h[0].transpose(0, 1).index_select(0, rows)
+                return expanded.view(count, -1, *expanded.shape[1:]).transpose(1, 2)
 
             y = F.scaled_dot_product_attention(
-                expand(q), expand(k), expand(v), is_causal=True, enable_gqa=True
+                expand(q, query),
+                expand(k, indices),
+                expand(v, indices),
+                is_causal=True,
+                enable_gqa=True,
             )
             y = y.transpose(1, 2).flatten(2).flatten(0, 1).index_select(0, valid)
             if len(self.groups) == 1:
@@ -281,10 +421,12 @@ class Packed(nn.Module):
         ):
             raise ValueError("unsupported Qwen3 configuration")
         self.config = cfg
+        self.compact, self.native = configure()
         self.norm = copy.deepcopy(model.norm)
         self.rotary_emb = model.rotary_emb
         self.task = "retrieval" if tasks else None
         self.prefix_ids = None
+        self.suffix_ids = ()
         self.markers = markers
         path = os.path.join(model.name_or_path, "model.safetensors")
         with open(path, "rb") as file:
@@ -295,6 +437,34 @@ class Packed(nn.Module):
                 _Layer(layer, tasks, weights, i) for i, layer in enumerate(model.layers)
             ]
         self.eval()
+        if self.native is not None:
+            try:
+                self._prepare_native()
+            except (AttributeError, RuntimeError, ValueError) as exc:
+                logging.getLogger("uvicorn.error").warning(
+                    "Using PyTorch CPU kernels for this model: %s", exc
+                )
+                self.compact, self.native = False, None
+
+    @torch.inference_mode()
+    def _prepare_native(self):
+        for layer in self.layers:
+            for proj in (layer.qkv, layer.o, layer.gate_up, layer.down):
+                proj.bind()
+        # Exercise the actual model's prepacked buffers, BF16 norms, RoPE and
+        # LoRA rounding. Check both the single-row and multi-row GEMM paths.
+        first = self.layers[0]
+        gen = torch.Generator(device="cpu").manual_seed(71923)
+        for length in (1, 7, 64):
+            x = torch.randn(1, length, 1024, generator=gen, device="cpu").bfloat16()
+            rope = self.rotary_emb(x, torch.arange(length)[None])
+            reference = first(x, self.task, rope, _Attention(length, 0, False, None), 0)
+            result = first(
+                x, self.task, rope, _Attention(length, 0, True, self.native), 0
+            )
+            if not torch.equal(result, reference):
+                raise RuntimeError(f"native layer mismatch at {length} tokens")
+        logging.getLogger("uvicorn.error").info("Jina native BF16 model check passed")
 
     def set_adapter(self, task):
         if task not in self.layers[0].qkv.adapters:
@@ -311,15 +481,45 @@ class Packed(nn.Module):
         self.prefix_ids = ids[:, :length].clone()
 
     @torch.inference_mode()
+    def prime_suffixes(self, suffixes):
+        """Precompute the template after the document count with one shared prefix."""
+        if not suffixes:
+            return
+        ids = nn.utils.rnn.pad_sequence(suffixes, batch_first=True)
+        start = self.prefix_ids.size(1)
+        x = self.embed_tokens(ids)
+        rope = self.rotary_emb(x, torch.arange(start, start + ids.size(1))[None])
+        # Width 128 keeps all static tokens in a single P @ V reduction panel.
+        attention = _Attention(128, start, True, self.native)
+        for layer in self.layers:
+            x = layer(x, None, rope, attention, ids.size(1))
+        # Counts such as 1 and 16 can share the same first number token.
+        self.suffix_ids = tuple(tokens.clone() for tokens in suffixes)
+
+    def _prefix(self, ids):
+        width = ids.size(1)
+        if self.prefix_ids is None or ids.size(0) != 1 or width < 128:
+            return 0, None
+        length = self.prefix_ids.size(1)
+        if not torch.equal(ids[:, :length], self.prefix_ids):
+            return 0, None
+        if self.native:
+            for index, tokens in enumerate(self.suffix_ids):
+                end = length + tokens.numel()
+                if torch.equal(ids[0, length:end], tokens):
+                    # A different first P @ V panel changes BF16 reductions
+                    # even for the same prompt prefix. Reuse only that panel.
+                    if 192 < width <= 384:
+                        end = min(end, width // 2)
+                    return end, index
+        return length, None
+
+    @torch.inference_mode()
     def forward(self, input_ids, attention_mask=None, use_cache=False, save=0):
         shape = input_ids.shape
-        prefix = 0
+        prefix, variant = self._prefix(input_ids)
         layout = None
         inverse = None
-        if self.prefix_ids is not None and shape[1] >= 128:
-            n = self.prefix_ids.size(1)
-            if torch.equal(input_ids[:, :n], self.prefix_ids):
-                prefix = n
         # Right padding never affects the real tokens of a causal decoder.
         # Compact expensive projections but keep attention boundaries intact.
         positions = torch.arange(prefix, shape[1])[None]
@@ -332,7 +532,7 @@ class Packed(nn.Module):
             if self.markers is not None:
                 raise ValueError("expected one unpadded reranker prompt")
             if attention_mask.sum() < 0.85 * ids.numel():
-                layout = _Layout(attention_mask)
+                layout = _Layout(attention_mask, self.compact, self.native)
                 ids = ids.flatten().index_select(0, layout.rows)[None]
                 positions = (layout.rows % shape[1])[None]
         if self.markers is None:
@@ -354,12 +554,27 @@ class Packed(nn.Module):
                 .flatten()
             )
             select = targets - prefix
+            if (
+                prefix
+                and self.compact
+                and targets.numel()
+                and (shape[1] <= 512 or self.native is not None)
+            ):
+                # Causality makes positions after the last marker irrelevant
+                # at every layer. Keep the original input/output shapes.
+                end = int(targets[-1]) + 1
+                if end - prefix >= 2:  # don't switch to a one-row reduction
+                    ids = ids[:, : end - prefix]
+                    positions = positions[:, : end - prefix]
+        attention = layout or _Attention(
+            shape[1], prefix, self.compact, self.native, variant
+        )
         x = self.embed_tokens(ids)
         rope = self.rotary_emb(x, positions)
         task = self.task
         for layer in self.layers[:-1]:
-            x = layer(x, task, rope, prefix, save, layout)
-        x = self.layers[-1](x, task, rope, prefix, save, layout, select)
+            x = layer(x, task, rope, attention, save)
+        x = self.layers[-1](x, task, rope, attention, save, select)
         x = self.norm(x)
         if inverse is not None:
             x = x.index_select(1, inverse)

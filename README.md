@@ -17,6 +17,8 @@ OpenAI-compatible API server for Jina embeddings and reranking models.
 
 见 [本分支的 HTTP 对照、内存和一致性测试](bench/cpu_inference.md)。离线单元测试使用 `python -m unittest -v test_cpu_inference`，真实模型对照使用 `python bench/cpu_compare.py`。
 
+Windows 上的 Ryzen 9 9900X 另有一套[可选的 C++ BF16 内核与实测记录](native_cpu/README.md)。默认关闭，需手动编译并设置 `JINA_CPU_NATIVE=1`。它复用现有主干和独立 LoRA 权重，不需要额外模型文件。
+
 ## 历史基准（启用上述优化之前，Ryzen 9 9900X，BF16，12 线程）
 
 默认配置（零额外内存）：
