@@ -28,7 +28,7 @@ FLAGS = (
     "-shared",
     "-static",
 )
-SOURCES = ("attention.cpp", "projections.cpp", "norm.cpp")
+SOURCES = ("attention.cpp", "projections.cpp", "norm.cpp", "pool.cpp")
 
 
 def library_path():

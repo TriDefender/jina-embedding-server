@@ -27,7 +27,15 @@ import platform
 # =============================================================================
 # CPU-serving defaults measured on the local 12-core Ryzen 9 9900X. Environment
 # overrides keep the same tuning surface available on different CPU topologies.
-MAX_THREADS = max(1, int(os.environ.get("JINA_TORCH_THREADS", "12")))
+def _inference_threads():
+    requested = max(1, int(os.environ.get("JINA_TORCH_THREADS", "12")))
+    # A smaller OpenMP team than oneDNN expects can leave output tiles
+    # unwritten. Set a consistent thread count before importing torch.
+    limit = os.getenv("OMP_THREAD_LIMIT", "").strip()
+    return min(requested, int(limit)) if limit.isdecimal() and int(limit) else requested
+
+
+MAX_THREADS = _inference_threads()
 TORCH_INTEROP_THREADS = max(
     1, int(os.environ.get("JINA_TORCH_INTEROP_THREADS", "2"))
 )
@@ -121,6 +129,11 @@ CPU_PACK_ENABLED = (
     and torch.backends.mkldnn.enabled
     and getattr(torch.cpu, "get_capabilities", dict)().get("avx512_bf16", False)
 )
+LORA_CACHE = os.getenv("JINA_LORA_CACHE", "resident").strip().lower()
+if LORA_CACHE not in {"resident", "hot", "hot-direct"}:
+    raise ValueError("JINA_LORA_CACHE must be 'resident', 'hot' or 'hot-direct'")
+if LORA_CACHE == "hot-direct" and sys.platform != "win32":
+    raise ValueError("hot-direct requires Windows. Use hot on other platforms.")
 REQUEST_TIMING_LOG = os.environ.get("JINA_REQUEST_TIMING_LOG", "0") in {
     "1",
     "true",
@@ -180,6 +193,7 @@ reranker_executor: ThreadPoolExecutor | None = None
 _merge_thread: threading.Thread | None = None
 reranker_lock = threading.Lock()  # Protects reranker_model._block_size mutations
 embedding_lock = threading.Lock()  # custom_st and PEFT share mutable adapter state
+_mixed_ready = False
 
 # In-memory storage for Files and Batches
 files_storage: Dict[str, Dict[str, Any]] = {}  # file_id -> file metadata + content
@@ -450,6 +464,62 @@ async def _rerank_documents(
     )
 
 
+def _try_mixed_sync(inputs):
+    from cpu_inference import encode_mixed
+
+    with embedding_lock:
+        return encode_mixed(embedding_model, inputs)
+
+
+def _adapter_cache():
+    if embedding_model is None or LORA_CACHE == "resident":
+        return None
+    return getattr(embedding_model._first_module().model, "adapter_cache", None)
+
+
+def _ordered_groups(groups):
+    """Use resident weights before eviction. Keep each prompt batch intact."""
+    if len(groups) < 2 or (cache := _adapter_cache()) is None:
+        return groups.items()
+    # current is only a scheduling hint. The worker rechecks under embedding_lock.
+    priority = {"retrieval": 0, cache.current: 1}
+    for task, _ in groups:
+        priority.setdefault(task, len(priority))
+    return sorted(groups.items(), key=lambda entry: priority[entry[0][0]])
+
+
+async def _check_mixed():
+    """Confirm tokenization, prompts, LoRA routing and the full output path."""
+    if os.getenv("JINA_CPU_CCD_BATCH", "0") != "1":
+        return False
+    samples = [
+        ("retrieval", "query", "What is machine learning?"),
+        ("text-matching", None, "上海港"),
+        ("clustering", "document", "Air freight and shipping"),
+        ("classification", "query", "cargo 📦"),
+    ]
+    try:
+        if _adapter_cache() is not None:
+            # Never load or evict a cold adapter during the startup check.
+            samples = [samples[0], ("retrieval", "document", "上海港")]
+        result = await asyncio.get_running_loop().run_in_executor(
+            embedding_executor, _try_mixed_sync, samples
+        )
+        if result is None:
+            return False
+        for (task, prompt, text), value in zip(samples, result, strict=True):
+            options = dict(task=task, normalize_embeddings=True, convert_to_numpy=False)
+            if prompt is not None:
+                options["prompt_name"] = prompt
+            reference = await _encode_embeddings([text], options)
+            if not torch.equal(value, reference[0]):
+                raise RuntimeError("mixed LoRA output mismatch")
+        return True
+    except Exception as exc:
+        print(f"      [WARN] Mixed LoRA disabled: {exc}")
+        return False
+
+
 async def _flush_embedding_batch():
     """Drain pending requests, group by (task, prompt_name), batch-encode."""
     global _pending_embeddings
@@ -465,7 +535,37 @@ async def _flush_embedding_batch():
         key = (req.task, req.prompt_name)
         groups.setdefault(key, []).append(req)
 
-    for (task, prompt_name), reqs in groups.items():
+    # Keep every existing same-task batch intact. Do not wait for partners.
+    if (
+        _mixed_ready
+        and 2 <= len(batch) <= 4
+        and len(batch) == len(groups)
+        and all(len(r.texts) == 1 for r in batch)
+    ):
+        ready = batch
+        cache = _adapter_cache()
+        if cache is not None and len({r.task for r in batch} - {"retrieval"}) > 1:
+            # Several cold tasks cannot share a slot in one forward. Still
+            # combine already resident groups, then serve the remaining ones.
+            resident = {"retrieval", cache.current}
+            ready = [r for r in batch if r.task in resident]
+        values = None
+        if len(ready) >= 2:
+            inputs = [(r.task, r.prompt_name, r.texts[0]) for r in ready]
+            try:
+                values = await asyncio.get_running_loop().run_in_executor(
+                    embedding_executor, _try_mixed_sync, inputs
+                )
+            except Exception:
+                # A failed group should not fail unrelated requests.
+                pass
+        if values is not None and len(values) == len(ready):
+            for req, value in zip(ready, values):
+                del groups[(req.task, req.prompt_name)]
+                if not req.future.done():
+                    req.future.set_result([value])
+
+    for (task, prompt_name), reqs in _ordered_groups(groups):
         try:
             # Flatten texts, track which request they belong to
             flat_texts: List[str] = []
@@ -538,10 +638,61 @@ async def _safe_flush():
 # =============================================================================
 
 
+def _load_embedding(*, hot=False):
+    """Build hot mode as a transaction. Never serve a retrieval-only PEFT model."""
+    options = {}
+    if hot:
+        path = os.path.join(EMBEDDING_MODEL_PATH, "config.json")
+        with open(path, encoding="utf-8") as f:
+            tasks = json.load(f)["task_names"]
+        if sorted(tasks) != sorted(VALID_EMBEDDING_TASKS):
+            raise ValueError("unexpected embedding task list")
+        # Jina's loader iterates config.task_names when loading PEFT weights.
+        options["config_kwargs"] = {"task_names": ["retrieval"]}
+    encoder = SentenceTransformer(
+        EMBEDDING_MODEL_PATH,
+        trust_remote_code=True,
+        model_kwargs={
+            "default_task": "retrieval",
+            "default_prompt": "query",
+            "dtype": MODEL_DTYPE,
+            "attn_implementation": "sdpa",
+        },
+        **options,
+    )
+    encoder.to(device=torch.device("cpu"), dtype=MODEL_DTYPE)
+    if hot:
+        from cpu_inference import pack_embedding
+
+        pack_embedding(
+            encoder._first_module(),
+            cold_tasks=tuple(name for name in tasks if name != "retrieval"),
+            cache_dir=os.getenv("JINA_LORA_CACHE_DIR"),
+            direct=LORA_CACHE == "hot-direct",
+        )
+        if LORA_CACHE == "hot":
+            # Move slot allocation off the first cold request. The direct
+            # policy keeps the smaller retrieval-only footprint until needed.
+            encoder._first_module().model.adapter_cache.reserve()
+    return encoder
+
+
+def _load_embedding_with_fallback():
+    if LORA_CACHE != "resident":
+        if CPU_PACK_ENABLED:
+            try:
+                return _load_embedding(hot=True), True
+            except Exception as exc:
+                print(f"      [WARN] Hot LoRA unavailable, retrying resident: {exc}")
+        else:
+            print("      [WARN] Hot LoRA requires packed BF16 CPU inference")
+    return _load_embedding(), False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Load models on startup."""
-    global embedding_model, reranker_model, _batch_flush_lock
+    global embedding_model, reranker_model, _batch_flush_lock, _mixed_ready
     global embedding_executor, reranker_executor, _merge_thread
 
     stage_t0 = time.perf_counter()
@@ -575,17 +726,10 @@ async def lifespan(app: FastAPI):
     # Load embedding model
     print(f"\n[1/2] Loading embedding model from: {EMBEDDING_MODEL_PATH}")
     try:
-        embedding_model = SentenceTransformer(
-            EMBEDDING_MODEL_PATH,
-            trust_remote_code=True,
-            model_kwargs={
-                "default_task": "retrieval",
-                "default_prompt": "query",
-                "dtype": MODEL_DTYPE,
-                "attn_implementation": "sdpa",
-            },
-        )
-        embedding_model.to(device=torch.device("cpu"), dtype=MODEL_DTYPE)
+        embedding_model, hot = _load_embedding_with_fallback()
+        if hot:
+            print(f"      [OK] Hot LoRA: retrieval pinned, one BF16 slot ({LORA_CACHE})")
+            stage("embedding BF16 projections packed")
         print(
             f"      [OK] Embedding model loaded (dim={embedding_model.get_sentence_embedding_dimension()})"
         )
@@ -682,7 +826,7 @@ async def lifespan(app: FastAPI):
         # module-tree sweeps (see TaskModelPool.train/_apply notes). Measured
         # ~-17 ms per single-text request and ~-21 ms per 10-text batch on
         # this machine, at zero memory cost.
-        if CPU_PACK_ENABLED:
+        if CPU_PACK_ENABLED and not hot:
             try:
                 from cpu_inference import pack_embedding
 
@@ -731,6 +875,20 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"      [FAIL] Failed to load reranker model: {e}")
         raise
+
+    # Experimental. Validate both local tokenizers before exposing either path.
+    if (
+        os.getenv("JINA_FAST_TOKENIZERS", "0").lower() in {"1", "true", "on"}
+        and not TORCH_COMPILE_ENABLED
+        and not LORA_MERGE_ENABLED
+    ):
+        try:
+            from cpu_tokenizers import install
+
+            install(embedding_model._first_module(), reranker_model)
+            stage("fast tokenizers verified")
+        except Exception as exc:
+            print(f"      [WARN] Using original tokenizers: {exc}")
 
     embedding_executor = ThreadPoolExecutor(
         max_workers=EMBEDDING_INFERENCE_WORKERS,
@@ -799,6 +957,9 @@ async def lifespan(app: FastAPI):
         )
     except Exception:
         pass
+    _mixed_ready = await _check_mixed()
+    if _mixed_ready:
+        print("      [OK] Mixed LoRA batch check passed")
     print("      [OK] Models pre-warmed")
     stage("warmup done")
 
@@ -813,6 +974,7 @@ async def lifespan(app: FastAPI):
     finally:
         # Cleanup
         print("Shutting down...")
+        _mixed_ready = False
         if embedding_executor is not None:
             embedding_executor.shutdown(wait=True, cancel_futures=False)
             embedding_executor = None
@@ -1421,7 +1583,7 @@ async def process_batch_job(batch_id: str):
         # Maps: line_index -> list[torch.Tensor] (embeddings for that line)
         embeddings_by_line: Dict[int, list] = {}
 
-        for (task, prompt_name), entries in task_groups.items():
+        for (task, prompt_name), entries in _ordered_groups(task_groups):
             # Flatten all texts in this group, tracking which line they belong to
             flat_texts: List[str] = []
             line_spans: List[tuple] = []  # (line_index, start, end)
@@ -1499,7 +1661,7 @@ async def process_batch_job(batch_id: str):
                 }
             )
 
-        # Sort results by original line order
+        # Preserve the existing custom_id ordering regardless of inference order.
         results.sort(key=lambda r: r["custom_id"])
 
         # Update progress
@@ -1631,6 +1793,16 @@ async def cancel_batch(batch_id: str):
 # =============================================================================
 
 if __name__ == "__main__":
+    if "--prepare-lora" in sys.argv[1:]:
+        if not CPU_PACK_ENABLED:
+            raise SystemExit("LoRA preparation requires packed BF16 CPU inference")
+        encoder = _load_embedding(hot=True)
+        cache = encoder._first_module().model.adapter_cache
+        for image in cache.prepare():
+            print(f"  [OK] {image} ({image.stat().st_size / 2**20:.2f} MiB)")
+        print(f"Prepared {len(cache.sources)} LoRA images, rebuilt {cache.rebuilds}")
+        raise SystemExit(0)
+
     import uvicorn
 
     print("""

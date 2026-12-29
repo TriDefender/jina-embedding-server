@@ -55,10 +55,12 @@ inline void rotate(bf16 *x, const bf16 *weight, const bf16 *c, const bf16 *s, fl
 } // namespace
 
 JINA_API int jina_norm(const bf16 *input, const bf16 *weight, bf16 *out, int rows, float eps,
-                       int threads) noexcept {
+                       int threads, Team *team) noexcept {
     if (!input || !weight || !out || rows < 1 || rows > (1 << 18) || threads < 1 || threads > 64)
         return 1;
-    parallel(std::min(threads, (rows + 7) / 8), [&](int tid, int nt) {
+    // Avoid shrinking and rebuilding the hot OpenMP team for short prompts.
+    int workers = team ? (rows <= 12 ? 1 : threads) : std::min(threads, (rows + 7) / 8);
+    parallel(team, workers, [&](int tid, int nt) {
         for (int i = (rows * tid) / nt; i < (rows * (tid + 1)) / nt; i++) {
             auto x = input + i * 1024;
             auto r = _mm512_set1_ps(scale<1024>(x, eps));
@@ -70,15 +72,24 @@ JINA_API int jina_norm(const bf16 *input, const bf16 *weight, bf16 *out, int row
 }
 JINA_API int jina_rope(bf16 *qkv, const bf16 *qw, const bf16 *kw, const bf16 *cos,
                        const bf16 *sin, int rows, int positions, float eps,
-                       int threads) noexcept {
+                       int threads, Team *team) noexcept {
     if (!qkv || !qw || !kw || !cos || !sin || rows < 1 || rows > (1 << 18) || positions < 1 ||
         threads < 1 || threads > 64)
         return 1;
-    parallel(std::min(threads, rows), [&](int tid, int nt) {
-        for (int i = (rows * tid) / nt; i < (rows * (tid + 1)) / nt; i++) {
+    int ng = groups(team);
+    if (team && threads != 6 * ng)
+        return 1;
+    parallel(team, team ? threads : std::min(threads, rows), [&](int tid, int nt) {
+        int cores = nt / ng;
+        int local = tid % cores, group = tid / cores;
+        for (int i = (rows * local) / cores; i < (rows * (local + 1)) / cores; i++) {
             int pos = (i % positions) * 128;
-            for (int h = 0; h < 24; h++)
-                rotate(qkv + i * 4096 + h * 128, h < 16 ? qw : kw, cos + pos, sin + pos, eps);
+            for (int h = 0; h < 24 / ng; h++) {
+                bool query = h < 16 / ng;
+                int index = query ? group * (16 / ng) + h :
+                            16 + group * (8 / ng) + h - 16 / ng;
+                rotate(qkv + i * 4096 + index * 128, query ? qw : kw, cos + pos, sin + pos, eps);
+            }
         }
     });
     return 0;
